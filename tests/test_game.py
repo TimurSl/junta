@@ -540,6 +540,104 @@ class ResourceTest(Base):
         self.assertGreater(n, 0)
 
 
+class RoleTest(Base):
+    def setc(self, cid, **kw):
+        ResourceTest.setc(self, cid, **kw)
+
+    def test_roles_and_duties(self):
+        a, b = self.user("Аня"), self.user("Боря")
+        cid = self.found(a, "Казарма")
+        game.join_country(self.conn, self.fresh(b), cid)
+        self.assertEqual(self.fresh(b)["role"], "worker")
+        with self.assertRaises(game.GameError):
+            game.checkin(self.conn, self.fresh(b), "army")
+        with self.assertRaises(game.GameError):
+            game.set_role(self.conn, self.fresh(b), "officer")
+        game.set_role(self.conn, self.fresh(b), "soldier")
+        with self.assertRaises(game.GameError):  # раз в ход
+            game.set_role(self.conn, self.fresh(b), "worker")
+        with self.assertRaises(game.GameError):  # не правитель
+            game.appoint(self.conn, self.fresh(b), b["id"])
+        game.appoint(self.conn, self.fresh(a), b["id"])
+        self.assertEqual(self.fresh(b)["role"], "officer")
+        with self.assertRaises(game.GameError):  # офицер не пашет
+            game.checkin(self.conn, self.fresh(b), "farm")
+        game.checkin(self.conn, self.fresh(b), "command")
+        game.appoint(self.conn, self.fresh(a), b["id"], officer=False)
+        self.assertEqual(self.fresh(b)["role"], "soldier")
+        self.unlock_move(b)
+        game.leave_country(self.conn, self.fresh(b))
+        self.assertEqual(self.fresh(b)["role"], "worker")
+
+    def test_officer_slots(self):
+        users = [self.user(f"u{i}") for i in range(3)]
+        cid = self.found(users[0], "Штаб")
+        for u in users[1:]:
+            game.join_country(self.conn, self.fresh(u), cid)
+            game.set_role(self.conn, self.fresh(u), "soldier")
+        self.setc(cid, soldiers=10)
+        self.assertEqual(game.officer_slots(10), 1)
+        game.appoint(self.conn, self.fresh(users[0]), users[1]["id"])
+        with self.assertRaises(game.GameError):
+            game.appoint(self.conn, self.fresh(users[0]), users[2]["id"])
+        self.setc(cid, soldiers=60)
+        game.appoint(self.conn, self.fresh(users[0]), users[2]["id"])
+
+    @mock.patch.object(game, "FUNNY_EVENTS", [("В стране {c} ничего не случилось.", {})])
+    def test_peasants_grow_feed_and_become_soldiers(self):
+        a = self.user()
+        cid = self.found(a, "Деревня")
+        self.setc(cid, military=0, food=50)
+        before = game.country(self.conn, cid)["peasants"]
+        game.tick(self.conn, self.cfg, random.Random(1), force=True)
+        c = game.country(self.conn, cid)
+        self.assertGreater(c["peasants"], before)
+        # солдат на смене обучает крестьян в рядовые
+        game.set_role(self.conn, self.fresh(a), "soldier")
+        game.checkin(self.conn, self.fresh(a), "army")
+        p0, s0 = c["peasants"], c["soldiers"]
+        game.tick(self.conn, self.cfg, random.Random(1), force=True)
+        c = game.country(self.conn, cid)
+        self.assertGreaterEqual(c["soldiers"], s0 + game.DRILL["army"] - 2)  # минус содержание
+        # набор в армию не забирает последних крестьян
+        self.setc(cid, gold=100_000, military=75, peasants=5, food=100)
+        game.tick(self.conn, self.cfg, random.Random(1), force=True)
+        self.assertGreaterEqual(game.country(self.conn, cid)["peasants"], resources.MIN_PEASANTS)
+
+    def test_land_without_hands(self):
+        self.assertEqual(resources.labour(0, 5), resources.LABOUR_FLOOR)
+        self.assertEqual(resources.labour(5, 5), 0.5)
+        self.assertEqual(resources.labour(100, 5), 1)
+        self.assertEqual(resources.worked({"gold": 4, "food": 3}, 0.5), {"gold": 2, "food": 2})
+
+    def test_empty_country_recovers(self):
+        # страна без крестьян и без еды не застревает навсегда: приходят бродяги, земля чуть родит
+        u = self.user("Ира")
+        cid = game.found_country(self.conn, self.cfg, u, "Пустошь", rng=random.Random(2))
+        self.setc(cid, peasants=0, food=0, soldiers=0)
+        with mock.patch.object(game, "FUNNY_EVENTS", [("В стране {c} ничего не случилось.", {})]):
+            for _ in range(3):
+                game.tick(self.conn, self.cfg, random.Random(1), force=True)
+        self.assertGreaterEqual(game.country(self.conn, cid)["peasants"], 2)
+
+    def test_command_bonus_and_officer_petition_weight(self):
+        a, b, ca, cb = WarTest.neighbours(self)
+        self.setc(ca, soldiers=100, iron=10)
+        base = game._power(self.conn, ca, {}, False)
+        self.assertAlmostEqual(game._power(self.conn, ca, {ca: {"command": 5}}, False), base * 1.3)
+        # хунта: две подписи офицеров весят как четыре
+        c, d = self.user("Вера"), self.user("Гена")
+        for u in (c, d):
+            game.join_country(self.conn, self.fresh(u), ca)
+            game.set_role(self.conn, self.fresh(u), "soldier")
+            self.setc(ca, soldiers=200)
+            game.appoint(self.conn, self.fresh(a), u["id"])
+            game.sign_petition(self.conn, self.cfg, self.fresh(u))
+        out = []
+        game._impeachments(self.conn, current_day(self.conn), out)
+        self.assertIsNone(game.country(self.conn, ca)["ruler_id"])
+
+
 class FakeBot:
     def __init__(self):
         self.sent = []
@@ -574,7 +672,9 @@ class BotTest(Base):
         self.assertIn("Бот-страна", fb.sent[-1][1])
         self.assertIn("🌾", fb.sent[-1][1])
         w.handle(self.conn, self.msg("/farm"))
-        self.assertIn("⚠️", fb.sent[-1][1])
+        self.assertIn("⚠️", fb.sent[-1][1])  # смена на сегодня уже есть
+        w.handle(self.conn, self.msg("/enlist"))
+        self.assertIn("Солдат", fb.sent[-1][1])
 
     def test_group_messages_ignored_and_callbacks(self):
         fb = FakeBot()

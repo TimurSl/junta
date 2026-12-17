@@ -12,9 +12,20 @@ from .db import current_day, get_meta, set_meta, tx
 DUTIES = {
     "work": "🛠 Работать",
     "farm": "🌾 Пахать",
-    "army": "🪖 Служить",
     "propaganda": "📣 Агитировать",
+    "army": "🪖 Служить",
+    "command": "⭐ Командовать",
 }
+# роли живых игроков. Боты бывают только крестьянами (рабочий класс) и рядовыми
+ROLES = {"worker": "👷 Житель", "soldier": "🪖 Солдат", "officer": "⭐ Офицер"}
+ROLE_DUTIES = {
+    "worker": ("work", "farm", "propaganda"),
+    "soldier": ("army",),
+    "officer": ("command",),
+}
+DRILL = {"army": 2, "command": 4}      # скольких крестьян смена обучает в рядовые
+COMMAND_BONUS, COMMAND_MAX = 0.10, 3   # +10% к силе армии за офицера на смене, до трёх
+SOLDIERS_PER_OFFICER = 50
 TAX_OPTIONS = (10, 25, 50)
 MILITARY_OPTIONS = (0, 25, 50, 75)
 TERRAIN_INCOME = {k: v[0] for k, v in resources.YIELD.items()}
@@ -206,7 +217,7 @@ def _leave(conn, user, day, reason="уезжает"):
         conn.execute("DELETE FROM candidates WHERE election_id=? AND user_id=?", (el["id"], user["id"]))
         conn.execute("DELETE FROM votes WHERE election_id=? AND (voter_id=? OR candidate_id=?)",
                      (el["id"], user["id"], user["id"]))
-    conn.execute("UPDATE users SET country_id=NULL WHERE id=?", (user["id"],))
+    conn.execute("UPDATE users SET country_id=NULL, role='worker' WHERE id=?", (user["id"],))
     if citizens(conn, old) == 0:
         _collapse(conn, old, day, f"🏚 Последний житель страны {cname(conn, old)} {reason}. Страна опустела и исчезла.")
         return
@@ -315,11 +326,82 @@ def checkin(conn, user, duty):
         raise GameError("Нет такой работы")
     _require_country(user)
     with tx(conn):
+        user = get_user(conn, user["id"])
+        _require_country(user)
+        if duty not in ROLE_DUTIES[user["role"]]:
+            allowed = ", ".join(DUTIES[d] for d in ROLE_DUTIES[user["role"]])
+            raise GameError(f"{ROLES[user['role']]} так не может. Тебе доступно: {allowed}")
         day = current_day(conn)
         if conn.execute("SELECT 1 FROM checkins WHERE user_id=? AND day=?", (user["id"], day)).fetchone():
             raise GameError("Сегодня ты уже отметился. Приходи после ежедневного хода")
         conn.execute("INSERT INTO checkins(user_id,day,duty,country_id) VALUES(?,?,?,?)",
                      (user["id"], day, duty, user["country_id"]))
+
+
+def officer_slots(soldiers):
+    """Сколько офицеров может быть в армии: один на каждые 50 рядовых, минимум один."""
+    return 1 + soldiers // SOLDIERS_PER_OFFICER
+
+
+def set_role(conn, user, role):
+    """Житель сам уходит в солдаты и обратно, офицер сам может сложить погоны. Раз в ход."""
+    if role not in ("worker", "soldier"):
+        raise GameError("Офицером себя не назначить. Это делает правитель")
+    with tx(conn):
+        user = get_user(conn, user["id"])
+        _require_country(user)
+        if user["role"] == role:
+            raise GameError(f"Ты и так {ROLES[role].split(' ', 1)[1].lower()}")
+        day = current_day(conn)
+        if user["role_day"] == day:
+            raise GameError("Менять роль можно раз в ход")
+        conn.execute("UPDATE users SET role=?, role_day=? WHERE id=?", (role, day, user["id"]))
+        if role == "soldier":
+            text = (f"🪖 {user['name']} складывает офицерские погоны и возвращается в строй"
+                    if user["role"] == "officer" else f"🪖 {user['name']} записывается в армию")
+        else:
+            text = f"👷 {user['name']} возвращается к мирной жизни"
+        news(conn, day, "role", f"{text} в стране {cname(conn, user['country_id'])}.")
+
+
+def appoint(conn, user, target, officer=True):
+    """Правитель производит солдата в офицеры или разжалует офицера в рядовые."""
+    with tx(conn):
+        c = _require_ruler(conn, get_user(conn, user["id"]))
+        t = get_user(conn, target)
+        if t is None or t["country_id"] != c["id"]:
+            raise GameError("Это не твой гражданин")
+        day = current_day(conn)
+        if officer:
+            if t["role"] != "soldier":
+                raise GameError("Офицером можно сделать только солдата. Пусть сначала запишется в армию")
+            have = conn.execute("SELECT COUNT(*) FROM users WHERE country_id=? AND role='officer'",
+                                (c["id"],)).fetchone()[0]
+            slots = officer_slots(c["soldiers"])
+            if have >= slots:
+                raise GameError(f"Офицеров уже {have}. На {c['soldiers']} рядовых положено {slots}: "
+                                f"один на каждые {SOLDIERS_PER_OFFICER}")
+            conn.execute("UPDATE users SET role='officer' WHERE id=?", (t["id"],))
+            news(conn, day, "role", f"⭐ {t['name']} получает офицерские погоны в армии страны {cname(conn, c['id'])}.")
+        else:
+            if t["role"] != "officer":
+                raise GameError("Этот гражданин и так не офицер")
+            conn.execute("UPDATE users SET role='soldier' WHERE id=?", (t["id"],))
+            news(conn, day, "role", f"🎖 {t['name']} лишается офицерских погон и возвращается в рядовые. "
+                                    f"В стране {cname(conn, c['id'])} шепчутся о заговоре.")
+
+
+def roster(conn, cid):
+    return [dict(id=u["id"], name=u["name"], role=u["role"]) for u in conn.execute(
+        "SELECT id, name, role FROM users WHERE country_id=? ORDER BY "
+        "CASE role WHEN 'officer' THEN 0 WHEN 'soldier' THEN 1 ELSE 2 END, name", (cid,))]
+
+
+def role_counts(conn, cid):
+    out = {r: 0 for r in ROLES}
+    for r in conn.execute("SELECT role, COUNT(*) n FROM users WHERE country_id=? GROUP BY role", (cid,)):
+        out[r["role"]] = r["n"]
+    return out
 
 
 def run_for_office(conn, cfg, user, slogan):
@@ -602,6 +684,9 @@ FUNNY_EVENTS = [
     ("🕯 В стране {c} сгорел склад досок. Пожарные грелись и не спешили. −{wood} дерева.", {"wood": (-20, -8)}),
     ("🧲 Кузнецы страны {c} перековали все ограды на мечи. +{iron} железа, соседские козы на свободе.",
      {"iron": (3, 8)}),
+    ("💒 В стране {c} крестьяне сыграли свадьбу на всю деревню. Через девять месяцев +{peasants} рабочих рук. "
+     "Ну, примерно.", {"peasants": (3, 6)}),
+    ("🤧 В стране {c} гуляет грипп. Лекарь прописал подорожник, −{peasants} крестьян.", {"peasants": (-5, -2)}),
     ("💀 Придворный астролог страны {c} предсказал конец света на четверг. Счастье −{happiness}, "
      "а пятницу всё равно никто не планировал.", {"happiness": (-6, -3)}),
 ]
@@ -631,10 +716,14 @@ def _land_stats(cells):
 def balance(c, people, y, ncells, cnt=None):
     """Чего ждать от следующего хода: доход с земли, еда на прокорм и ёмкость складов."""
     cnt = cnt or {}
+    share = resources.labour(c["peasants"], ncells)
+    y = resources.worked(y, share)
+    y["gold"] += round(c["peasants"] * resources.PEASANT_TAX * c["tax"] / 100)
     food_in = y["food"] + cnt.get("farm", 0) * resources.FARM_FOOD
-    need = resources.food_need(people, c["soldiers"])
+    need = resources.food_need(people, c["soldiers"], c["peasants"])
     return {"income": dict(y, food=food_in), "food_need": need, "food_net": food_in - need,
-            "caps": resources.caps(ncells), "armed": round(resources.armed_share(c["soldiers"], c["iron"]) * 100)}
+            "caps": resources.caps(ncells), "armed": round(resources.armed_share(c["soldiers"], c["iron"]) * 100),
+            "labour": round(share * 100), "housing": resources.housing(ncells)}
 
 
 def _economy(conn, day, counts, rng, out):
@@ -643,8 +732,9 @@ def _economy(conn, day, counts, rng, out):
         cid = c["id"]
         cnt = counts.get(cid, {})
         workers, army, prop = cnt.get("work", 0), cnt.get("army", 0), cnt.get("propaganda", 0)
-        y = prod.get(cid, ZERO)
-        b = balance(c, citizens(conn, cid), y, ncells.get(cid, 0), cnt)
+        b = balance(c, citizens(conn, cid), prod.get(cid, ZERO), ncells.get(cid, 0), cnt)
+        y = b["income"]
+        peasants = c["peasants"]
         food = c["food"] + b["food_net"]
         hungry = food < 0
         work_gold = round(workers * 40 * c["tax"] / 100)
@@ -655,11 +745,18 @@ def _economy(conn, day, counts, rng, out):
         nwars = conn.execute("SELECT COUNT(*) FROM wars WHERE attacker=? OR defender=?",
                              (cid, cid)).fetchone()[0]
         happy -= 3 * nwars
-        soldiers = c["soldiers"] + army * 2
+        # рядовые берутся из крестьян: их обучают солдаты и офицеры на смене и нанимает казна
+        # но не тех, кто нужен земле: поле без рук не родит
+        keep = max(resources.MIN_PEASANTS, resources.PEASANTS_PER_CELL * ncells.get(cid, 0))
+        spare = lambda: max(0, peasants - keep)
+        drilled = min(sum(DRILL[d] * cnt.get(d, 0) for d in DRILL), spare())
+        peasants -= drilled
+        soldiers = c["soldiers"] + drilled
         if not hungry:  # за пустую миску в армию никто не идёт
-            recruits = (gold * c["military"] // 100) // SOLDIER_PRICE
+            recruits = min((gold * c["military"] // 100) // SOLDIER_PRICE, spare())
             gold -= recruits * SOLDIER_PRICE
             soldiers += recruits
+            peasants -= recruits
         gold -= soldiers // 10
         if gold < 0:
             deserters = max(1, soldiers // 10)
@@ -674,10 +771,25 @@ def _economy(conn, day, counts, rng, out):
             soldiers -= fled
             happy -= 8 + 4 * min(hungry_days - 1, 3)
             food = 0
+            starved = min(math.ceil(peasants * 0.10), max(0, peasants - resources.MIN_PEASANTS))
+            peasants -= starved
             when = "Амбары пусты" if hungry_days == 1 else f"Голод уже {hungry_days} {_plural(hungry_days, 'день', 'дня', 'дней')}"
-            out.append(f"☠️ Голод в стране {cname(conn, cid)}. {when}, "
-                       f"{fled} {_plural(fled, 'солдат ушёл', 'солдата ушли', 'солдат ушли')} искать еду, "
-                       f"народ доедает ремни.")
+            losses = []
+            if fled:
+                losses.append(f"{fled} {_plural(fled, 'солдат ушёл', 'солдата ушли', 'солдат ушли')} искать еду")
+            if starved:
+                losses.append(f"{starved} {_plural(starved, 'крестьянин не пережил', 'крестьянина не пережили', 'крестьян не пережили')} ночь")
+            tail = ", ".join(losses) if losses else "люди едят кору и молчат"
+            out.append(f"☠️ Голод в стране {cname(conn, cid)}. {when}, {tail}.")
+        else:
+            room = b["housing"] - peasants
+            if room > 0 and food >= resources.GROWTH_STOCK * b["food_need"]:
+                # сытые крестьяне плодятся, пока есть где жить и чем кормить детей
+                peasants += min(room, max(1, round(peasants * resources.PEASANT_GROWTH)))
+            elif room < 0:  # тесно: лишние уходят искать землю получше
+                peasants -= math.ceil(-room / 2)
+        if peasants < resources.MIN_PEASANTS:  # бродяги прибиваются даже к нищей стране
+            peasants += 1
         caps = b["caps"]
         if food > caps["food"]:
             if food - caps["food"] >= 15 and rng.random() < 0.3:
@@ -691,8 +803,8 @@ def _economy(conn, day, counts, rng, out):
             gold -= lost
             out.append(f"🔥 В стране {cname(conn, cid)} бунт: народ растащил {lost} золота из казны.")
         conn.execute("UPDATE countries SET gold=?, soldiers=?, happiness=?, food=?, wood=?, iron=?, "
-                     "hungry_days=? WHERE id=?",
-                     (gold, max(0, soldiers), happy, food, wood, iron, hungry_days, cid))
+                     "hungry_days=?, peasants=? WHERE id=?",
+                     (gold, max(0, soldiers), happy, food, wood, iron, hungry_days, max(0, peasants), cid))
 
 
 def _power(conn, cid, counts, defending):
@@ -700,7 +812,9 @@ def _power(conn, cid, counts, defending):
     c = country(conn, cid)
     armed = resources.armed_share(c["soldiers"], c["iron"])
     p = c["soldiers"] * (0.5 + c["happiness"] / 100) * (0.7 + 0.6 * armed)
-    p += 3 * counts.get(cid, {}).get("army", 0)
+    cnt = counts.get(cid, {})
+    p += 3 * cnt.get("army", 0)
+    p *= 1 + COMMAND_BONUS * min(cnt.get("command", 0), COMMAND_MAX)
     if defending:
         p *= 1.1
         for a in allies_of(conn, cid):
@@ -748,12 +862,18 @@ def _wars(conn, day, counts, rng, out):
                     conn.execute("UPDATE provinces SET capital=1 WHERE id=?", (left["id"],))
         for cid in unarmed:
             out.append(f"🍴 Армия страны {cname(conn, cid)} идёт в бой с вилами и черенками: железа нет.")
+        led = [r["name"] for r in conn.execute(
+            "SELECT u.name FROM checkins ch JOIN users u ON u.id=ch.user_id "
+            "WHERE ch.day=? AND ch.country_id=? AND ch.duty='command' ORDER BY u.name", (day, win))]
+        if led:
+            who = "офицера " + led[0] if len(led) == 1 else "офицеров " + ", ".join(led[:3])
+            out.append(f"⭐ Армией страны {cname(conn, win)} командовали силами {who}.")
         if taken:
             out.append(f"🗡 {cname(conn, win)} побеждает {cname(conn, lose)} и забирает {', '.join(taken)}.")
         else:
             out.append(f"🛡 {cname(conn, win)} отбился от {cname(conn, lose)}, но земли не взял.")
         if provinces_of(conn, lose) == 0:
-            n = conn.execute("UPDATE users SET country_id=?, citizen_since=? WHERE country_id=?",
+            n = conn.execute("UPDATE users SET country_id=?, citizen_since=?, role='worker' WHERE country_id=?",
                              (win, time.time(), lose)).rowcount
             _collapse(conn, lose, day, f"☠️ Страна {cname(conn, lose)} стёрта с карты. "
                                        f"{n} её жителей теперь живут в {cname(conn, win)}.")
@@ -761,7 +881,9 @@ def _wars(conn, day, counts, rng, out):
 
 def _impeachments(conn, day, out):
     for c in conn.execute("SELECT * FROM countries WHERE alive=1 AND ruler_id IS NOT NULL").fetchall():
-        sigs = conn.execute("SELECT COUNT(*) FROM petitions p JOIN users u ON u.id=p.user_id "
+        # подпись офицера весит вдвое: это же хунта
+        sigs = conn.execute("SELECT COALESCE(SUM(CASE WHEN u.role='officer' THEN 2 ELSE 1 END), 0) "
+                            "FROM petitions p JOIN users u ON u.id=p.user_id "
                             "WHERE p.country_id=? AND p.ruler_since_day=? AND u.country_id=?",
                             (c["id"], c["ruler_since_day"], c["id"])).fetchone()[0]
         active = conn.execute("SELECT COUNT(DISTINCT user_id) FROM checkins WHERE country_id=? AND day>?",
@@ -951,6 +1073,7 @@ def country_info(conn, c, neighbours=None, land=None):
         "id": c["id"], "name": c["name"], "emoji": c["emoji"], "color": c["color"],
         "gold": c["gold"], "soldiers": c["soldiers"], "happiness": c["happiness"],
         "food": c["food"], "wood": c["wood"], "iron": c["iron"], "hungry_days": c["hungry_days"],
+        "peasants": c["peasants"], "roles": role_counts(conn, c["id"]), "officer_slots": officer_slots(c["soldiers"]),
         "balance": balance(c, people, prod.get(c["id"], ZERO), ncells.get(c["id"], 0)),
         "tax": c["tax"], "military": c["military"], "motto": c["motto"],
         "open_borders": bool(c["open_borders"]), "founded_day": c["founded_day"],
@@ -974,7 +1097,7 @@ def public_state(conn, cfg, user=None):
         "day": day, "width": mapgen.WIDTH, "height": mapgen.HEIGHT,
         "world": get_meta(conn, "world", "earth"), "climate": float(get_meta(conn, "climate", "0")),
         "countries": countries, "wars": wars, "news": newsrows,
-        "duties": DUTIES, "tax_options": TAX_OPTIONS, "military_options": MILITARY_OPTIONS,
+        "duties": DUTIES, "roles": ROLES, "role_duties": ROLE_DUTIES, "tax_options": TAX_OPTIONS, "military_options": MILITARY_OPTIONS,
         "emojis": mapgen.EMOJIS, "terrain": mapgen.TERRAIN, "terrain_codes": mapgen.CODE,
         "income": TERRAIN_INCOME, "settleable": sorted(mapgen.SETTLEABLE), "term_days": cfg.term_days,
         "yields": {k: dict(zip(("gold", "food", "wood", "iron"), v)) for k, v in resources.YIELD.items()},
@@ -1013,6 +1136,7 @@ def _me(conn, cfg, user, day):
     cid = user["country_id"]
     me = {
         "id": user["id"], "name": user["name"], "country": cid, "is_ruler": False,
+        "role": user["role"], "role_locked": user["role_day"] == day,
         "can_vote": can_vote(cfg, user),
         "vote_from": max(user["created_at"], user["citizen_since"]) + cfg.vote_min_age_hours * 3600,
         "move_from": (user["moved_at"] + MOVE_COOLDOWN) if (cid and user["moved_at"]) else 0,
@@ -1040,6 +1164,7 @@ def _me(conn, cfg, user, day):
                       for p in conn.execute("SELECT * FROM proposals WHERE to_id=?", (cid,))],
         "settle_cost": settle_price(provinces_of(conn, cid), c["wood"])[0],
         "settle_wood": resources.settle_wood(provinces_of(conn, cid)),
+        "roster": roster(conn, cid),
         "settle_left": cfg.settle_per_day - (c["settled_today"] if c["settle_day"] == day else 0),
     })
     return me
@@ -1059,7 +1184,8 @@ def country_summary(conn, cfg, user):
     lines = [
         f"{c['emoji']} <b>{_esc(c['name'])}</b>" + (f" — «{_esc(c['motto'])}»" if c["motto"] else ""),
         f"👑 Правитель: {_esc(info['ruler'])}" + (" (это ты)" if c["ruler_id"] == user["id"] else ""),
-        f"👥 {info['citizens']} граждан · 🗺 {info['provinces']} провинций",
+        f"🎭 Ты: {ROLES[user['role']]}",
+        f"👥 {info['citizens']} граждан · 👷 {c['peasants']} крестьян · 🗺 {info['provinces']} провинций",
         f"💰 {c['gold']} · 🪖 {c['soldiers']} · 🙂 {c['happiness']}% · налог {c['tax']}%",
         f"🌾 {c['food']} ({info['balance']['food_net']:+d} за ход) · 🪵 {c['wood']} · ⛏ {c['iron']} · "
         f"вооружено {info['balance']['armed']}%",
@@ -1072,7 +1198,11 @@ def country_summary(conn, cfg, user):
         other = w["defender"] if w["attacker"] == c["id"] else w["attacker"]
         lines.append(f"⚔️ Война с {_esc(cname(conn, other))}")
     lines.append(f"🗳 Выборы на ходу дня {el['closes_day']}, кандидатов: {len(cands)}")
-    lines.append("✅ Сегодня ты уже на смене" if ci else "⏰ Ты ещё не отметился: /work, /farm, /army или /agitate")
+    if ci:
+        lines.append("✅ Сегодня ты уже на смене")
+    else:
+        cmds = {"work": "/work", "farm": "/farm", "propaganda": "/agitate", "army": "/army", "command": "/command"}
+        lines.append("⏰ Ты ещё не отметился: " + ", ".join(cmds[d] for d in ROLE_DUTIES[user["role"]]))
     return "\n".join(lines)
 
 

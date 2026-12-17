@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS countries (
     wood INTEGER NOT NULL DEFAULT 20,
     iron INTEGER NOT NULL DEFAULT 5,
     hungry_days INTEGER NOT NULL DEFAULT 0,
+    peasants INTEGER NOT NULL DEFAULT 10,
     tax INTEGER NOT NULL DEFAULT 25,
     military INTEGER NOT NULL DEFAULT 25,
     open_borders INTEGER NOT NULL DEFAULT 1,
@@ -57,6 +58,8 @@ CREATE TABLE IF NOT EXISTS users (
     citizen_since REAL NOT NULL DEFAULT 0,
     moved_at REAL NOT NULL DEFAULT 0,
     bot_chat INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL DEFAULT 'worker',
+    role_day INTEGER NOT NULL DEFAULT -1,
     banned INTEGER NOT NULL DEFAULT 0
 );
 
@@ -207,6 +210,9 @@ MIGRATIONS = [
     ("countries", "iron", "INTEGER NOT NULL DEFAULT 5"),
     ("countries", "hungry_days", "INTEGER NOT NULL DEFAULT 0"),
     ("provinces", "deposit", "TEXT NOT NULL DEFAULT ''"),
+    ("countries", "peasants", "INTEGER NOT NULL DEFAULT 10"),
+    ("users", "role", "TEXT NOT NULL DEFAULT 'worker'"),
+    ("users", "role_day", "INTEGER NOT NULL DEFAULT -1"),
 ]
 
 

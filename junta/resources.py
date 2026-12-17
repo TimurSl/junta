@@ -76,8 +76,35 @@ def production(cells):
     return out
 
 
-def food_need(citizens, soldiers):
-    return citizens * CITIZEN_EATS + math.ceil(soldiers / SOLDIERS_PER_FOOD)
+PEASANTS_PER_FOOD = 5     # пятеро крестьян съедают одну еду
+PEASANTS_PER_CELL = 2     # столько рук нужно клетке, чтобы она давала всё
+HOUSING_BASE, HOUSING_PER_CELL = 10, 6
+PEASANT_GROWTH = 0.10
+PEASANT_TAX = 0.4         # золота с крестьянина при налоге 100%
+MIN_PEASANTS = 3
+LABOUR_FLOOR = 0.3   # даже без крестьян игроки и их родня что-то ковыряют на земле
+GROWTH_STOCK = 3     # крестьяне плодятся, только если еды в амбаре на 3 хода вперёд          # последних в армию не забирают
+
+
+def food_need(citizens, soldiers, peasants=0):
+    return (citizens * CITIZEN_EATS + math.ceil(soldiers / SOLDIERS_PER_FOOD)
+            + math.ceil(peasants / PEASANTS_PER_FOOD))
+
+
+def housing(ncells):
+    return HOUSING_BASE + HOUSING_PER_CELL * ncells
+
+
+def labour(peasants, ncells):
+    """Какую долю урожая земля отдаёт: без рук она не родит."""
+    if ncells <= 0:
+        return 1.0
+    return max(LABOUR_FLOOR, min(1.0, peasants / (PEASANTS_PER_CELL * ncells)))
+
+
+def worked(y, share):
+    """Доход с земли с поправкой на рабочие руки. Золото и железо тоже добывают люди."""
+    return {k: round(v * share) if share < 1 else v for k, v in y.items()}
 
 
 def caps(ncells):

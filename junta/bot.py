@@ -19,11 +19,13 @@ HELP = (
     "/found Название — поселиться на свободной земле и основать страну\n"
     "/countries — все страны, можно вступить\n"
     "/leave — уехать из страны\n"
-    "/work /farm /army /agitate — отметиться на сегодня\n"
+    "/work /farm /agitate — смена жителя, /army — солдата, /command — офицера\n"
+    "/enlist — уйти в солдаты, /discharge — вернуться в жители\n"
     "/run Лозунг — пойти в правители\n"
     "/vote — проголосовать\n"
     "/news — новости прошлого дня\n\n"
     "Еда, дерево и железо копятся с земли. Без еды голод, без железа армия воюет вилами.\n"
+    "Крестьяне и рядовые — боты, офицеров назначает правитель из солдат-игроков.\n"
     "Войны, указы, рынок и карта — на сайте."
 )
 
@@ -34,14 +36,18 @@ COMMANDS = [
     ("countries", "список стран"),
     ("work", "работать сегодня"),
     ("farm", "пахать сегодня"),
-    ("army", "служить сегодня"),
+    ("army", "служить сегодня (солдат)"),
+    ("command", "командовать сегодня (офицер)"),
+    ("enlist", "записаться в армию"),
+    ("discharge", "вернуться к мирной жизни"),
     ("agitate", "агитировать сегодня"),
     ("vote", "голосовать"),
     ("news", "новости"),
     ("help", "что умеет бот"),
 ]
 
-DUTY_CMD = {"work": "work", "farm": "farm", "army": "army", "agitate": "propaganda"}
+DUTY_CMD = {"work": "work", "farm": "farm", "army": "army", "agitate": "propaganda", "command": "command"}
+ROLE_CMD = {"enlist": "soldier", "discharge": "worker"}
 
 
 def esc(s):
@@ -130,6 +136,10 @@ class BotWorker:
         if cmd in DUTY_CMD:
             game.checkin(conn, user, DUTY_CMD[cmd])
             return self.reply(msg, f"✅ {esc(game.DUTIES[DUTY_CMD[cmd]])}: записал. Итоги на ежедневном ходу.")
+        if cmd in ROLE_CMD:
+            game.set_role(conn, user, ROLE_CMD[cmd])
+            user = game.get_user(conn, user["id"])
+            return self.reply(msg, f"🎭 Теперь ты {esc(game.ROLES[user['role']])}.", self.duty_buttons(user))
         if cmd == "found":
             if not arg:
                 return self.reply(msg, "Напиши название: <code>/found Великая Картошка</code>")
@@ -213,6 +223,9 @@ class BotWorker:
             elif kind == "duty" and val in game.DUTIES:
                 game.checkin(conn, user, val)
                 answer = "Записал"
+            elif kind == "role" and val in ("worker", "soldier"):
+                game.set_role(conn, user, val)
+                answer = "Теперь ты " + game.ROLES[val]
             else:
                 answer = "Не понял"
         except (game.GameError, ValueError) as e:
@@ -233,8 +246,13 @@ class BotWorker:
     def duty_buttons(self, user):
         if not user["country_id"]:
             return self.site_button()
-        btns = [{"text": v, "callback_data": f"duty:{k}"} for k, v in game.DUTIES.items()]
-        return [btns[i:i + 2] for i in range(0, len(btns), 2)]
+        btns = [{"text": game.DUTIES[k], "callback_data": f"duty:{k}"} for k in game.ROLE_DUTIES[user["role"]]]
+        rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+        if user["role"] == "worker":
+            rows.append([{"text": "🪖 Записаться в армию", "callback_data": "role:soldier"}])
+        else:
+            rows.append([{"text": "👷 Вернуться к мирной жизни", "callback_data": "role:worker"}])
+        return rows
 
     def reply(self, msg, text, keyboard=None):
         try:

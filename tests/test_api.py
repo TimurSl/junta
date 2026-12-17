@@ -103,8 +103,15 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(status, 200, body)
         _, state, _ = call("/api/state")
         self.assertTrue(state["me"]["is_ruler"])
+        self.assertEqual(call("/api/checkin", {"duty": "army"})[0], 400)  # житель не служит
+        self.assertEqual(call("/api/role", {"role": "soldier"})[0], 200)
+        self.assertEqual(call("/api/role", {"role": "worker"})[0], 400)  # раз в ход
         self.assertEqual(call("/api/checkin", {"duty": "army"})[0], 200)
         self.assertEqual(call("/api/checkin", {"duty": "army"})[0], 400)
+        self.assertEqual(call("/api/ruler/appoint", {"target": uid})[0], 200)
+        _, state, _ = call("/api/state")
+        self.assertEqual(state["me"]["role"], "officer")
+        self.assertEqual(state["me"]["roster"][0]["role"], "officer")
         self.assertEqual(call("/api/run", {"slogan": "Крошки всем"})[0], 200)
         self.assertEqual(call("/api/vote", {"candidate": uid})[0], 200)
         self.assertEqual(call("/api/ruler/policy", {"tax": 10, "open_borders": False})[0], 200)

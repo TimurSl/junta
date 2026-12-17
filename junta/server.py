@@ -244,6 +244,7 @@ def make_handler(cfg):
                 "/api/withdraw": lambda: game.withdraw(conn, user),
                 "/api/vote": lambda: game.vote(conn, cfg, user, _int(data.get("candidate"), "кандидат")),
                 "/api/petition": lambda: game.sign_petition(conn, cfg, user),
+                "/api/role": lambda: game.set_role(conn, user, data.get("role")),
                 "/api/ruler/settle": lambda: game.settle(
                     conn, cfg, user, _int(data.get("col"), "колонка"), _int(data.get("row"), "строка")),
                 "/api/ruler/policy": lambda: game.set_policy(
@@ -255,6 +256,8 @@ def make_handler(cfg):
                 "/api/ruler/peace": lambda: game.offer_peace(conn, user, _int(target, "страна")),
                 "/api/ruler/alliance": lambda: game.offer_alliance(conn, user, _int(target, "страна")),
                 "/api/ruler/break": lambda: game.break_alliance(conn, user, _int(target, "страна")),
+                "/api/ruler/appoint": lambda: game.appoint(
+                    conn, user, _int(target, "гражданин"), officer=bool(data.get("officer", True))),
                 "/api/ruler/market": lambda: game.market(
                     conn, user, data.get("item"), _int(data.get("qty"), "количество"), data.get("side")),
             }

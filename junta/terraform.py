@@ -54,7 +54,7 @@ def step(conn, cfg, day, rng=None):
     """
     rng = rng or random.Random()
     cells = {(p["col"], p["row"]): dict(p) for p in conn.execute(
-        "SELECT id,col,row,name,terrain,elevation,moisture,owner_id,capital FROM provinces")}
+        "SELECT id,col,row,name,terrain,elevation,moisture,owner_id,capital,wonder FROM provinces")}
     before = {k: (p["terrain"], p["elevation"], p["moisture"], p["name"], p["owner_id"])
               for k, p in cells.items()}
     events = []
@@ -106,7 +106,7 @@ def step(conn, cfg, day, rng=None):
     used = {p["name"] for p in cells.values() if p["name"]}
     sunk, frozen, counts = [], [], {"sunk": 0, "rose": 0, "changed": 0}
     for k, p in cells.items():
-        if p["capital"]:
+        if p["capital"] or p["wonder"]:  # столицы и чудо света не тонут
             p["elevation"] = max(p["elevation"], CAPITAL_MIN)
         p["elevation"] = round(p["elevation"], 3)
         p["moisture"] = round(p["moisture"], 3)

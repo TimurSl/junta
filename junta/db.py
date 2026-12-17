@@ -31,7 +31,15 @@ CREATE TABLE IF NOT EXISTS countries (
     last_decree_day INTEGER NOT NULL DEFAULT -1,
     settle_day INTEGER NOT NULL DEFAULT -1,
     settled_today INTEGER NOT NULL DEFAULT 0,
-    alive INTEGER NOT NULL DEFAULT 1
+    alive INTEGER NOT NULL DEFAULT 1,
+    season INTEGER NOT NULL DEFAULT 1,
+    science INTEGER NOT NULL DEFAULT 0,
+    research TEXT NOT NULL DEFAULT '',
+    anthem TEXT NOT NULL DEFAULT '',
+    flag TEXT NOT NULL DEFAULT '',
+    culture_day INTEGER NOT NULL DEFAULT -1,
+    betrayals INTEGER NOT NULL DEFAULT 0,
+    surprise INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS provinces (
@@ -43,6 +51,7 @@ CREATE TABLE IF NOT EXISTS provinces (
     elevation REAL NOT NULL DEFAULT 0,
     moisture REAL NOT NULL DEFAULT 0.5,
     deposit TEXT NOT NULL DEFAULT '',
+    wonder INTEGER NOT NULL DEFAULT 0,
     owner_id INTEGER REFERENCES countries(id),
     capital INTEGER NOT NULL DEFAULT 0,
     UNIQUE (col, row)
@@ -60,6 +69,7 @@ CREATE TABLE IF NOT EXISTS users (
     bot_chat INTEGER NOT NULL DEFAULT 0,
     role TEXT NOT NULL DEFAULT 'worker',
     role_day INTEGER NOT NULL DEFAULT -1,
+    exile_day INTEGER NOT NULL DEFAULT -1,
     banned INTEGER NOT NULL DEFAULT 0
 );
 
@@ -143,6 +153,130 @@ CREATE TABLE IF NOT EXISTS news (
     text TEXT NOT NULL
 );
 
+-- сезоны: зал славы и награды игроков
+CREATE TABLE IF NOT EXISTS hall_of_fame (
+    id INTEGER PRIMARY KEY,
+    season INTEGER NOT NULL,
+    place INTEGER NOT NULL,
+    goal TEXT NOT NULL,
+    country TEXT NOT NULL,
+    emoji TEXT NOT NULL,
+    ruler TEXT NOT NULL DEFAULT '',
+    score INTEGER NOT NULL,
+    day INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS awards (
+    id INTEGER PRIMARY KEY,
+    season INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    title TEXT NOT NULL
+);
+-- общемировые кризисы и вклад стран в их решение
+CREATE TABLE IF NOT EXISTS crises (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    started_day INTEGER NOT NULL,
+    ends_day INTEGER NOT NULL,
+    target INTEGER NOT NULL,
+    pool INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'active'
+);
+CREATE TABLE IF NOT EXISTS crisis_aid (
+    crisis_id INTEGER NOT NULL,
+    country_id INTEGER NOT NULL,
+    amount INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (crisis_id, country_id)
+);
+-- технологии
+CREATE TABLE IF NOT EXISTS techs (
+    country_id INTEGER NOT NULL,
+    tech TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    PRIMARY KEY (country_id, tech)
+);
+-- договоры: пакт о ненападении и торговля, со сроком
+CREATE TABLE IF NOT EXISTS treaties (
+    kind TEXT NOT NULL,
+    a INTEGER NOT NULL,
+    b INTEGER NOT NULL,
+    since_day INTEGER NOT NULL,
+    until_day INTEGER NOT NULL,
+    PRIMARY KEY (kind, a, b)
+);
+-- переписка правителей
+CREATE TABLE IF NOT EXISTS letters (
+    id INTEGER PRIMARY KEY,
+    from_cid INTEGER NOT NULL,
+    to_cid INTEGER NOT NULL,
+    from_uid INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    hidden INTEGER NOT NULL DEFAULT 0
+);
+-- донесения разведки: видит только заказчик
+CREATE TABLE IF NOT EXISTS intel (
+    id INTEGER PRIMARY KEY,
+    country_id INTEGER NOT NULL,
+    target INTEGER NOT NULL,
+    day INTEGER NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS spy_missions (
+    country_id INTEGER NOT NULL,
+    day INTEGER NOT NULL,
+    PRIMARY KEY (country_id, day)
+);
+-- пропаганда игроков для вестника
+CREATE TABLE IF NOT EXISTS posts (
+    id INTEGER PRIMARY KEY,
+    country_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    official INTEGER NOT NULL DEFAULT 0,
+    hidden INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS post_likes (
+    post_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    PRIMARY KEY (post_id, user_id)
+);
+-- суды над офицерами
+CREATE TABLE IF NOT EXISTS trials (
+    id INTEGER PRIMARY KEY,
+    country_id INTEGER NOT NULL,
+    accused_id INTEGER NOT NULL,
+    judge_id INTEGER NOT NULL,
+    charge TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    verdict TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS trial_votes (
+    trial_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    guilty INTEGER NOT NULL,
+    PRIMARY KEY (trial_id, user_id)
+);
+-- жалобы на тексты игроков
+CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    item_id INTEGER NOT NULL,
+    reporter_id INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    resolved INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (kind, item_id, reporter_id)
+);
+-- бот ждёт от игрока текст следующим сообщением
+CREATE TABLE IF NOT EXISTS bot_pending (
+    tg_id INTEGER PRIMARY KEY,
+    action TEXT NOT NULL,
+    arg TEXT NOT NULL DEFAULT '',
+    expires_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS ratelimit (
     key TEXT NOT NULL,
     ts REAL NOT NULL
@@ -213,6 +347,16 @@ MIGRATIONS = [
     ("countries", "peasants", "INTEGER NOT NULL DEFAULT 10"),
     ("users", "role", "TEXT NOT NULL DEFAULT 'worker'"),
     ("users", "role_day", "INTEGER NOT NULL DEFAULT -1"),
+    ("users", "exile_day", "INTEGER NOT NULL DEFAULT -1"),
+    ("provinces", "wonder", "INTEGER NOT NULL DEFAULT 0"),
+    ("countries", "season", "INTEGER NOT NULL DEFAULT 1"),
+    ("countries", "science", "INTEGER NOT NULL DEFAULT 0"),
+    ("countries", "research", "TEXT NOT NULL DEFAULT ''"),
+    ("countries", "anthem", "TEXT NOT NULL DEFAULT ''"),
+    ("countries", "flag", "TEXT NOT NULL DEFAULT ''"),
+    ("countries", "culture_day", "INTEGER NOT NULL DEFAULT -1"),
+    ("countries", "betrayals", "INTEGER NOT NULL DEFAULT 0"),
+    ("countries", "surprise", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -240,6 +384,10 @@ def init(conn, cfg):
     if get_meta(conn, "initialized") == "1":
         if get_meta(conn, "world") is None:
             raise RuntimeError("База от старой версии с маленькой картой. Удали её, мир создастся заново")
+        if get_meta(conn, "season") is None:  # мир до сезонов: текущий становится первым сезоном
+            from . import season
+            with tx(conn):
+                season.start(conn, cfg, 1, current_day(conn), announce=False)
         return False
     with tx(conn):
         conn.executemany(
@@ -253,6 +401,8 @@ def init(conn, cfg):
         set_meta(conn, "world", cfg.world)
         set_meta(conn, "climate", 0)
         set_meta(conn, "initialized", "1")
+        from . import season
+        season.start(conn, cfg, 1, 1, announce=False)
         text = ("🕯 Из тумана проступили знакомые материки. Земля ничья, и это ненадолго. Заселяйтесь, пока можно."
                 if cfg.world == "earth" else
                 "🕯 Из чёрной воды поднялся новый мир. Земля ничья, и это ненадолго. Заселяйтесь, пока можно.")

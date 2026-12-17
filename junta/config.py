@@ -38,6 +38,10 @@ class Config:
     settle_per_day: int = 2
     # страна без активных граждан столько ходов разваливается
     ruin_after_days: int = 7
+    # длина сезона в ходах; в конце итоги, награды и новый мир
+    season_days: int = 45
+    # Telegram id модераторов через запятую: видят жалобы, скрывают тексты, банят
+    admins: str = ""
     # telegram
     telegram_token_file: str = ""
     telegram_chat_id: str = ""
@@ -67,6 +71,13 @@ class Config:
             if os.path.exists(p):
                 cfg.telegram_token_file = p
         return cfg
+
+    def admin_ids(self):
+        out = set()
+        for part in str(self.admins).replace(" ", "").split(","):
+            if part.lstrip("-").isdigit():
+                out.add(int(part))
+        return out
 
     def telegram_token(self):
         if not self.telegram_token_file:

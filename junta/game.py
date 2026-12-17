@@ -7,6 +7,7 @@ import time
 import math
 
 from . import auth, mapgen, resources, terraform
+from . import tech
 from .db import current_day, get_meta, set_meta, tx
 
 DUTIES = {
@@ -15,11 +16,12 @@ DUTIES = {
     "propaganda": "📣 Агитировать",
     "army": "🪖 Служить",
     "command": "⭐ Командовать",
+    "study": "📚 Изучать",
 }
 # роли живых игроков. Боты бывают только крестьянами (рабочий класс) и рядовыми
 ROLES = {"worker": "👷 Житель", "soldier": "🪖 Солдат", "officer": "⭐ Офицер"}
 ROLE_DUTIES = {
-    "worker": ("work", "farm", "propaganda"),
+    "worker": ("work", "farm", "propaganda", "study"),
     "soldier": ("army",),
     "officer": ("command",),
 }
@@ -125,9 +127,14 @@ def neighbours_of(conn, cid):
 
 def border_provinces(conn, loser, winner):
     cells = _cells(conn)
-    return [p for p in cells.values() if p["owner_id"] == loser and any(
+    land = [p for p in cells.values() if p["owner_id"] == loser and any(
         cells.get(n) is not None and cells[n]["owner_id"] == winner
         for n in mapgen.neighbors(p["col"], p["row"]))]
+    if land or not tech.has(conn, winner, "fleet"):
+        return land
+    # морской десант: высаживаются на чужой берег
+    return [p for p in cells.values() if p["owner_id"] == loser and any(
+        cells.get(n) is not None and cells[n]["terrain"] == "ocean" for n in mapgen.neighbors(p["col"], p["row"]))]
 
 
 def free_spots(conn, distance):
@@ -236,6 +243,7 @@ def _collapse(conn, cid, day, text):
     conn.execute("DELETE FROM wars WHERE attacker=? OR defender=?", (cid, cid))
     conn.execute("DELETE FROM alliances WHERE a=? OR b=?", (cid, cid))
     conn.execute("DELETE FROM proposals WHERE from_id=? OR to_id=?", (cid, cid))
+    conn.execute("DELETE FROM treaties WHERE a=? OR b=?", (cid, cid))
     conn.execute("UPDATE elections SET closed=1 WHERE country_id=? AND closed=0", (cid,))
     news(conn, day, "collapse", text)
 
@@ -269,8 +277,9 @@ def found_country(conn, cfg, user, name, emoji=None, col=None, row=None, rng=Non
         emoji = emoji or rng.choice(mapgen.EMOJIS)
         now = time.time()
         cur = conn.execute(
-            "INSERT INTO countries(name,emoji,color,founder_id,founded_day,ruler_id,ruler_since_day) "
-            "VALUES(?,?,?,?,?,?,?)", (name, emoji, color, user["id"], day, user["id"], day))
+            "INSERT INTO countries(name,emoji,color,founder_id,founded_day,ruler_id,ruler_since_day,season) "
+            "VALUES(?,?,?,?,?,?,?,?)", (name, emoji, color, user["id"], day, user["id"], day,
+                                        int(get_meta(conn, "season", "1"))))
         cid = cur.lastrowid
         conn.execute("UPDATE provinces SET owner_id=?, capital=1 WHERE id=?", (cid, spot["id"]))
         cells = _cells(conn)
@@ -355,6 +364,8 @@ def set_role(conn, user, role):
         day = current_day(conn)
         if user["role_day"] == day:
             raise GameError("Менять роль можно раз в ход")
+        if user["exile_day"] > day:
+            raise GameError(f"Ты на рудниках по приговору суда до хода {user['exile_day']}")
         conn.execute("UPDATE users SET role=?, role_day=? WHERE id=?", (role, day, user["id"]))
         if role == "soldier":
             text = (f"🪖 {user['name']} складывает офицерские погоны и возвращается в строй"
@@ -483,11 +494,18 @@ def settle_cost(nprov):
     return 20 + 6 * nprov
 
 
-def settle_price(nprov, wood_in_stock):
+def settle_price(nprov, wood_in_stock, rail=False):
     """(золото, дерево) за новую клетку. Недостающее дерево докупается за золото."""
     need = resources.settle_wood(nprov)
     wood = min(need, max(0, wood_in_stock))
-    return settle_cost(nprov) + (need - wood) * resources.WOOD_PRICE, wood
+    gold = settle_cost(nprov) + (need - wood) * resources.WOOD_PRICE
+    if rail:
+        gold = gold * 7 // 10
+    return gold, wood
+
+
+def settle_limit(conn, cfg, cid):
+    return cfg.settle_per_day + (1 if tech.has(conn, cid, "railroad") else 0)
 
 
 def market(conn, user, item, qty, side):
@@ -527,8 +545,9 @@ def settle(conn, cfg, user, col, row):
         c = _require_ruler(conn, user)
         day = current_day(conn)
         done = c["settled_today"] if c["settle_day"] == day else 0
-        if done >= cfg.settle_per_day:
-            raise GameError(f"За ход можно освоить не больше {cfg.settle_per_day} клеток")
+        limit = settle_limit(conn, cfg, c["id"])
+        if done >= limit:
+            raise GameError(f"За ход можно освоить не больше {limit} клеток")
         cells = _cells(conn)
         p = cells.get((col, row))
         if p is None or p["terrain"] == "ocean":
@@ -541,7 +560,7 @@ def settle(conn, cfg, user, col, row):
                    for n in mapgen.neighbors(col, row)):
             raise GameError("Осваивать можно только землю рядом со своей страной")
         n = provinces_of(conn, c["id"])
-        cost, wood = settle_price(n, c["wood"])
+        cost, wood = settle_price(n, c["wood"], tech.has(conn, c["id"], "railroad"))
         if c["gold"] < cost:
             short = resources.settle_wood(n) - wood
             extra = f" (из них {short * resources.WOOD_PRICE} за {short} недостающего дерева)" if short else ""
@@ -594,10 +613,13 @@ def declare_war(conn, user, target):
         t = country(conn, target)
         if t is None or not t["alive"] or target == cid:
             raise GameError("Нет такой страны")
-        if target not in neighbours_of(conn, cid):
-            raise GameError("Воевать можно только с соседями по границе")
+        from . import diplomacy
+        if not diplomacy.reach(conn, cid, target):
+            raise GameError("Воевать можно только с соседями по границе, а через море — с флотом")
         if allied(conn, cid, target):
-            raise GameError("Это твой союзник. Сначала разорви союз")
+            raise GameError("Это твой союзник. Разорви союз или ударь в спину")
+        if diplomacy.treaty(conn, "pact", cid, target):
+            raise GameError("У вас пакт о ненападении. Напасть можно только ударом в спину")
         if at_war(conn, cid, target):
             raise GameError("Вы и так воюете")
         day = current_day(conn)
@@ -618,7 +640,7 @@ def _propose(conn, kind, cid, target, who):
         return True
     conn.execute("INSERT OR REPLACE INTO proposals(kind,from_id,to_id,day) VALUES(?,?,?,?)",
                  (kind, cid, target, day))
-    word = "мир" if kind == "peace" else "союз"
+    word = {"peace": "мир", "alliance": "союз", "pact": "пакт о ненападении", "trade": "торговый договор"}[kind]
     news(conn, day, "diplomacy", f"🕊 {who} ({cname(conn, cid)}) предлагает {word} стране {cname(conn, target)}.")
     return False
 
@@ -713,17 +735,29 @@ def _land_stats(cells):
     return prod, ncells
 
 
-def balance(c, people, y, ncells, cnt=None):
+def mods(conn, cid, day):
+    """Множители от технологий, сезона и кризиса."""
+    from . import season
+    k = tech.known(conn, cid)
+    return {"food": season.food_factor(conn, day) * (1.2 if "agriculture" in k else 1.0),
+            "work": 1.25 if "tools" in k else 1.0, "prop": 2 if "printing" in k else 1,
+            "growth": 1.5 if "medicine" in k else 1.0}
+
+
+def balance(c, people, y, ncells, cnt=None, m=None, upkeep=0):
     """Чего ждать от следующего хода: доход с земли, еда на прокорм и ёмкость складов."""
     cnt = cnt or {}
     share = resources.labour(c["peasants"], ncells)
     y = resources.worked(y, share)
+    if m:
+        y["food"] = round(y["food"] * m["food"])
+    y["gold"] -= upkeep
     y["gold"] += round(c["peasants"] * resources.PEASANT_TAX * c["tax"] / 100)
     food_in = y["food"] + cnt.get("farm", 0) * resources.FARM_FOOD
     need = resources.food_need(people, c["soldiers"], c["peasants"])
     return {"income": dict(y, food=food_in), "food_need": need, "food_net": food_in - need,
             "caps": resources.caps(ncells), "armed": round(resources.armed_share(c["soldiers"], c["iron"]) * 100),
-            "labour": round(share * 100), "housing": resources.housing(ncells)}
+            "labour": round(share * 100), "housing": resources.housing(ncells), "upkeep": upkeep}
 
 
 def _economy(conn, day, counts, rng, out):
@@ -732,16 +766,19 @@ def _economy(conn, day, counts, rng, out):
         cid = c["id"]
         cnt = counts.get(cid, {})
         workers, army, prop = cnt.get("work", 0), cnt.get("army", 0), cnt.get("propaganda", 0)
-        b = balance(c, citizens(conn, cid), prod.get(cid, ZERO), ncells.get(cid, 0), cnt)
+        m = mods(conn, cid, day)
+        n = ncells.get(cid, 0)
+        b = balance(c, citizens(conn, cid), prod.get(cid, ZERO), n, cnt, m, tech.upkeep(conn, cid, n))
         y = b["income"]
         peasants = c["peasants"]
         food = c["food"] + b["food_net"]
         hungry = food < 0
-        work_gold = round(workers * 40 * c["tax"] / 100)
+        work_gold = round(workers * 40 * c["tax"] / 100 * m["work"])
         if hungry:
             work_gold //= 2  # на голодный желудок много не наработаешь
         gold = c["gold"] + y["gold"] + work_gold
-        happy = c["happiness"] + {10: 4, 25: 0, 50: -6}.get(c["tax"], 0) + min(prop * 2, 10)
+        happy = c["happiness"] + {10: 4, 25: 0, 50: -6}.get(c["tax"], 0) + min(prop * 2 * m["prop"], 10 * m["prop"])
+        happy -= tech.unrest(conn, cid, n)
         nwars = conn.execute("SELECT COUNT(*) FROM wars WHERE attacker=? OR defender=?",
                              (cid, cid)).fetchone()[0]
         happy -= 3 * nwars
@@ -785,7 +822,7 @@ def _economy(conn, day, counts, rng, out):
             room = b["housing"] - peasants
             if room > 0 and food >= resources.GROWTH_STOCK * b["food_need"]:
                 # сытые крестьяне плодятся, пока есть где жить и чем кормить детей
-                peasants += min(room, max(1, round(peasants * resources.PEASANT_GROWTH)))
+                peasants += min(room, max(1, round(peasants * resources.PEASANT_GROWTH * m["growth"])))
             elif room < 0:  # тесно: лишние уходят искать землю получше
                 peasants -= math.ceil(-room / 2)
         if peasants < resources.MIN_PEASANTS:  # бродяги прибиваются даже к нищей стране
@@ -815,8 +852,17 @@ def _power(conn, cid, counts, defending):
     cnt = counts.get(cid, {})
     p += 3 * cnt.get("army", 0)
     p *= 1 + COMMAND_BONUS * min(cnt.get("command", 0), COMMAND_MAX)
+    k = tech.known(conn, cid)
+    if "gunpowder" in k:
+        p *= 1.25
+    if not defending and c["surprise"]:
+        p *= 1.3  # удар в спину: бывший союзник не ждал
     if defending:
         p *= 1.1
+        if "masonry" in k:
+            p *= 1.15
+        if provinces_of(conn, cid) <= tech.SMALL:
+            p *= 1.2  # маленькую страну защищают все: каждый куст знаком
         for a in allies_of(conn, cid):
             p += 0.3 * country(conn, a)["soldiers"]
     return p
@@ -836,6 +882,7 @@ def _wars(conn, day, counts, rng, out):
                 unarmed.append(cid)
             conn.execute("UPDATE countries SET iron=iron-? WHERE id=?",
                          (resources.iron_spent(c["soldiers"], c["iron"]), cid))
+        conn.execute("UPDATE countries SET surprise=0 WHERE id=?", (a,))
         win, lose = (a, d) if pa > pd else (d, a)
         pw, pl = max(pa, pd), min(pa, pd)
         for cid, frac in ((win, 0.10), (lose, 0.25)):
@@ -981,6 +1028,12 @@ def _land(conn, cfg, day, rng, out):
             _collapse(conn, cid, day, f"🌊 Страна {cname(conn, cid)} целиком ушла под воду.")
 
 
+def _landless(conn, day):
+    for c in conn.execute("SELECT id FROM countries WHERE alive=1").fetchall():
+        if provinces_of(conn, c["id"]) == 0:
+            _collapse(conn, c["id"], day, f"🕳 Страна {cname(conn, c['id'])} осталась без единой клетки и исчезла.")
+
+
 def _plural(n, one, few, many):
     n = abs(n) % 100
     if 10 < n < 20:
@@ -1021,13 +1074,21 @@ def tick(conn, cfg, rng=None, force=False):
         day = current_day(conn)
         counts = _counts(conn, day)
         out = []
+        from . import culture, diplomacy, season
         _economy(conn, day, counts, rng, out)
+        tech.tick(conn, day, counts, out)
+        diplomacy.tick(conn, day, out)
         _wars(conn, day, counts, rng, out)
         _impeachments(conn, day, out)
+        culture.tick(conn, day, out)
         _ruins(conn, cfg, day, out)
         _land(conn, cfg, day, rng, out)
+        season.crisis_tick(conn, cfg, day, rng, out)
+        tech.secession(conn, day, rng, out)
         _events(conn, rng, out)
+        _landless(conn, day)
         _elections(conn, cfg, day + 1, rng, out)
+        season.tick(conn, cfg, day, rng, out)
         for text in out:
             news(conn, day, "tick", text)
         set_meta(conn, "day", day + 1)
@@ -1074,7 +1135,11 @@ def country_info(conn, c, neighbours=None, land=None):
         "gold": c["gold"], "soldiers": c["soldiers"], "happiness": c["happiness"],
         "food": c["food"], "wood": c["wood"], "iron": c["iron"], "hungry_days": c["hungry_days"],
         "peasants": c["peasants"], "roles": role_counts(conn, c["id"]), "officer_slots": officer_slots(c["soldiers"]),
-        "balance": balance(c, people, prod.get(c["id"], ZERO), ncells.get(c["id"], 0)),
+        "balance": balance(c, people, prod.get(c["id"], ZERO), ncells.get(c["id"], 0), None,
+                           mods(conn, c["id"], current_day(conn)),
+                           tech.upkeep(conn, c["id"], ncells.get(c["id"], 0))),
+        "techs": sorted(tech.known(conn, c["id"])), "betrayals": c["betrayals"],
+        "flag": c["flag"], "anthem": c["anthem"],
         "tax": c["tax"], "military": c["military"], "motto": c["motto"],
         "open_borders": bool(c["open_borders"]), "founded_day": c["founded_day"],
         "ruler": ruler_name(conn, c), "ruler_id": c["ruler_id"],
@@ -1107,6 +1172,12 @@ def public_state(conn, cfg, user=None):
         "settle_distance": cfg.settle_distance,
         "bot": cfg.telegram_bot_username, "dev_login": cfg.dev_login, "me": None,
     }
+    from . import culture, diplomacy, season
+    state.update({
+        "season": season.public(conn), "techs": tech.catalog(), "diplomacy": diplomacy.catalog(),
+        "palette": {k: v[0] for k, v in culture.PALETTE.items()}, "patterns": culture.PATTERNS,
+        "posts": culture.posts(conn, day, user["id"] if user is not None else None),
+    })
     if user is not None:
         state["me"] = _me(conn, cfg, user, day)
     return state
@@ -1143,6 +1214,11 @@ def _me(conn, cfg, user, day):
         "checked_in": None, "election": None, "petition": None, "proposals": [], "settle_cost": None,
         "free_spots": len(free_spots(conn, cfg.settle_distance)),
     }
+    from . import culture, diplomacy, season
+    me["titles"] = season.titles_of(conn, user["id"])
+    me["is_admin"] = culture.is_admin(cfg, user)
+    me["reports"] = culture.open_reports(conn) if me["is_admin"] else []
+    me["exile_day"] = user["exile_day"]
     if not cid:
         return me
     c = country(conn, cid)
@@ -1162,11 +1238,20 @@ def _me(conn, cfg, user, day):
         "petition": {"signatures": sigs, "signed": signed},
         "proposals": [dict(kind=p["kind"], from_id=p["from_id"])
                       for p in conn.execute("SELECT * FROM proposals WHERE to_id=?", (cid,))],
-        "settle_cost": settle_price(provinces_of(conn, cid), c["wood"])[0],
+        "settle_cost": settle_price(provinces_of(conn, cid), c["wood"], tech.has(conn, cid, "railroad"))[0],
         "settle_wood": resources.settle_wood(provinces_of(conn, cid)),
         "roster": roster(conn, cid),
-        "settle_left": cfg.settle_per_day - (c["settled_today"] if c["settle_day"] == day else 0),
+        "settle_left": settle_limit(conn, cfg, cid) - (c["settled_today"] if c["settle_day"] == day else 0),
+        "tech": tech.state(conn, cid),
+        "treaties": diplomacy.treaties_of(conn, cid),
+        "trials": culture.trials(conn, cid, user["id"]),
+        "crisis_given": season.given(conn, cid),
     })
+    if me["is_ruler"]:
+        me["letters"] = diplomacy.letters_for(conn, cid)
+        me["intel"] = diplomacy.intel_for(conn, cid)
+        me["spied_today"] = conn.execute("SELECT 1 FROM spy_missions WHERE country_id=? AND day=?",
+                                         (cid, day)).fetchone() is not None
     return me
 
 
@@ -1201,7 +1286,7 @@ def country_summary(conn, cfg, user):
     if ci:
         lines.append("✅ Сегодня ты уже на смене")
     else:
-        cmds = {"work": "/work", "farm": "/farm", "propaganda": "/agitate", "army": "/army", "command": "/command"}
+        cmds = {"work": "/work", "farm": "/farm", "propaganda": "/agitate", "army": "/army", "command": "/command", "study": "/study"}
         lines.append("⏰ Ты ещё не отметился: " + ", ".join(cmds[d] for d in ROLE_DUTIES[user["role"]]))
     return "\n".join(lines)
 

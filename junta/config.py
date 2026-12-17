@@ -1,0 +1,62 @@
+"""Настройки берутся из переменных окружения JUNTA_* (и флагов CLI)."""
+
+import os
+from dataclasses import dataclass, fields
+
+
+def _bool(v):
+    return str(v).lower() in ("1", "true", "yes", "on")
+
+
+@dataclass
+class Config:
+    db: str = "junta.sqlite3"
+    host: str = "127.0.0.1"
+    port: int = 8095
+    # доверять X-Real-IP от 127.0.0.1 (когда сзади nginx)
+    behind_proxy: bool = False
+    secure_cookie: bool = False
+    public_url: str = ""
+    # сид карты, применяется только при первом init
+    seed: int = 1337
+    # срок правления в днях (ходах)
+    term_days: int = 3
+    # сколько часов должно пройти с регистрации/получения гражданства до права голоса
+    vote_min_age_hours: int = 24
+    # анти-мультиакк
+    reg_per_ip_per_day: int = 3
+    reg_per_hour_global: int = 40
+    login_per_ip_15min: int = 15
+    actions_per_user_minute: int = 60
+    # telegram
+    telegram_token_file: str = ""
+    telegram_chat_id: str = ""
+
+    @classmethod
+    def from_env(cls, env=None):
+        env = os.environ if env is None else env
+        cfg = cls()
+        for f in fields(cls):
+            key = "JUNTA_" + f.name.upper()
+            if key in env:
+                raw = env[key]
+                if f.type is int or f.type == "int":
+                    val = int(raw)
+                elif f.type is bool or f.type == "bool":
+                    val = _bool(raw)
+                else:
+                    val = raw
+                setattr(cfg, f.name, val)
+        # systemd LoadCredential кладёт токен сюда
+        cred_dir = env.get("CREDENTIALS_DIRECTORY")
+        if not cfg.telegram_token_file and cred_dir:
+            p = os.path.join(cred_dir, "telegram-token")
+            if os.path.exists(p):
+                cfg.telegram_token_file = p
+        return cfg
+
+    def telegram_token(self):
+        if not self.telegram_token_file:
+            return os.environ.get("JUNTA_TELEGRAM_TOKEN", "").strip()
+        with open(self.telegram_token_file, encoding="utf-8") as fh:
+            return fh.read().strip()

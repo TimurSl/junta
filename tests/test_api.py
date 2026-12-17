@@ -70,7 +70,18 @@ class ApiTest(unittest.TestCase):
         code, state, _ = call("/api/state")
         self.assertEqual(code, 200)
         self.assertIsNone(state["me"])
-        self.assertGreater(len(state["provinces"]), 100)
+        self.assertNotIn("provinces", state)
+        code, m, _ = call("/api/map")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(m["t"]), m["w"] * m["h"])
+        self.assertEqual(len(m["o"]), m["w"] * m["h"])
+        # тот же ответ по ETag не пересылается
+        with urllib.request.urlopen(self.base + "/api/map") as r:
+            etag = r.headers["ETag"]
+        req = urllib.request.Request(self.base + "/api/map", headers={"If-None-Match": etag})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req)
+        self.assertEqual(e.exception.code, 304)
 
     def test_login_with_bot_code_and_play(self):
         conn = connect(self.cfg.db)

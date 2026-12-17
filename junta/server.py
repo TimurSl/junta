@@ -6,6 +6,7 @@ import os
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import gzip
 import hashlib
 import threading
 import urllib.parse
@@ -65,10 +66,26 @@ def make_handler(cfg):
                 self.wfile.write(body)
 
         def json(self, code, obj, extra=None):
-            body = json.dumps(obj, ensure_ascii=False).encode()
+            body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
             h = {"Cache-Control": "no-store"}
             h.update(extra or {})
+            if len(body) > 2048 and "gzip" in self.headers.get("Accept-Encoding", ""):
+                body = gzip.compress(body, 6)
+                h["Content-Encoding"] = "gzip"
+                h["Vary"] = "Accept-Encoding"
             self._send(code, body, "application/json; charset=utf-8", h)
+
+        def map_json(self, conn):
+            """Карта отдельно от состояния: большая, а меняется редко. Браузер переспрашивает по ETag."""
+            body = json.dumps(game.map_state(conn), ensure_ascii=False, separators=(",", ":")).encode()
+            etag = '"' + hashlib.sha256(body).hexdigest()[:20] + '"'
+            h = {"Cache-Control": "no-cache", "ETag": etag, "Vary": "Accept-Encoding"}
+            if self.headers.get("If-None-Match") == etag:
+                return self._send(304, b"", "application/json; charset=utf-8", h)
+            if "gzip" in self.headers.get("Accept-Encoding", ""):
+                body = gzip.compress(body, 6)
+                h["Content-Encoding"] = "gzip"
+            self._send(200, body, "application/json; charset=utf-8", h)
 
         def token(self):
             raw = self.headers.get("Cookie", "")
@@ -106,6 +123,8 @@ def make_handler(cfg):
                 if path == "/api/state":
                     user = auth.session_user(conn, self.token())
                     return self.json(200, game.public_state(conn, cfg, user))
+                if path == "/api/map":
+                    return self.map_json(conn)
                 if path == "/healthz":
                     return self.json(200, {"ok": True, "day": game.current_day(conn)})
             finally:

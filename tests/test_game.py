@@ -44,22 +44,57 @@ class Base(unittest.TestCase):
 
 
 class MapTest(unittest.TestCase):
-    def test_world_is_random_but_reproducible(self):
+    def test_world_is_reproducible(self):
         a, b, c = mapgen.generate(1), mapgen.generate(1), mapgen.generate(2)
         self.assertEqual(a, b)
         self.assertNotEqual(a, c)
-        self.assertGreater(len(a), mapgen.WIDTH * mapgen.HEIGHT * 0.25)
-        cells = {(p["col"], p["row"]) for p in a}
-        for p in a:  # одиночных островов из одной клетки нет
-            self.assertTrue(any(n in cells for n in mapgen.neighbors(p["col"], p["row"])))
+        self.assertEqual(len(a), mapgen.WIDTH * mapgen.HEIGHT)
         self.assertLessEqual({p["terrain"] for p in a}, set(mapgen.TERRAIN))
+        for p in a:  # имена есть ровно у суши
+            self.assertEqual(bool(p["name"]), p["terrain"] != "ocean")
 
-    def test_hex_distance(self):
+    def test_earth_has_continents(self):
+        cells = {(p["col"], p["row"]): p for p in mapgen.generate(1, "earth")}
+        land = sum(p["terrain"] != "ocean" for p in cells.values())
+        self.assertTrue(0.25 < land / len(cells) < 0.4)
+        # грубые проверки формы: центр Африки — суша, середина Тихого океана — море
+        def at(lon, lat):
+            return min(cells.values(), key=lambda p: abs(mapgen.longitude(p["col"], p["row"]) - lon)
+                       + abs(mapgen.latitude(p["row"]) - lat))
+        self.assertNotEqual(at(20, 5)["terrain"], "ocean")
+        self.assertEqual(at(-150, 0)["terrain"], "ocean")
+        self.assertEqual(at(0, -80)["terrain"], "ice")
+        self.assertIn(at(25, 25)["terrain"], ("desert", "savanna", "plain"))
+
+    def test_random_world(self):
+        a = mapgen.generate(5, "random")
+        land = sum(p["terrain"] != "ocean" for p in a)
+        self.assertTrue(0.2 < land / len(a) < 0.5)
+        with self.assertRaises(ValueError):
+            mapgen.generate(5, "mars")
+
+    def test_hex_distance_and_wrap(self):
         self.assertEqual(mapgen.hex_distance((0, 0), (0, 0)), 0)
         for n in mapgen.neighbors(5, 5):
             self.assertEqual(mapgen.hex_distance((5, 5), n), 1)
         for n in mapgen.neighbors(4, 4):
             self.assertEqual(mapgen.hex_distance((4, 4), n), 1)
+        # карта замкнута: правый край граничит с левым
+        last = mapgen.WIDTH - 1
+        self.assertIn((0, 10), set(mapgen.neighbors(last, 10)))
+        self.assertIn((last, 10), set(mapgen.neighbors(0, 10)))
+        self.assertEqual(mapgen.hex_distance((0, 10), (last, 10)), 1)
+        self.assertEqual(len(list(mapgen.neighbors(3, 0))), 4)  # у полюса соседей меньше
+
+    def test_climate(self):
+        self.assertEqual(mapgen.terrain_for(36, -0.1, 0.5), "ocean")
+        self.assertEqual(mapgen.terrain_for(0, 0.1, 0.5), "ice")
+        self.assertEqual(mapgen.terrain_for(36, 0.1, 0.1), "desert")
+        self.assertEqual(mapgen.terrain_for(36, 0.1, 0.9), "jungle")
+        self.assertEqual(mapgen.terrain_for(36, 0.9, 0.5), "mountains")
+        # сильное похолодание превращает тундру в ледник
+        row = next(r for r in range(mapgen.HEIGHT) if mapgen.terrain_for(r, 0.1, 0.5) == "tundra")
+        self.assertEqual(mapgen.terrain_for(row, 0.1, 0.5, climate=-0.15), "ice")
 
 
 class AccountTest(Base):
@@ -167,14 +202,16 @@ class SettleTest(Base):
         a = self.user()
         cid = self.found(a, "Огурцово")
         cells = {(p["col"], p["row"]): p for p in self.conn.execute("SELECT * FROM provinces")}
-        target = next(k for k, p in cells.items() if p["owner_id"] is None and any(
+        target = next(k for k, p in cells.items() if p["owner_id"] is None
+                      and p["terrain"] in mapgen.SETTLEABLE and any(
             cells.get(n) is not None and cells[n]["owner_id"] == cid for n in mapgen.neighbors(*k)))
         before = game.country(self.conn, cid)["gold"]
         game.settle(self.conn, self.cfg, self.fresh(a), *target)
         self.assertLess(game.country(self.conn, cid)["gold"], before)
         self.assertEqual(self.conn.execute("SELECT owner_id FROM provinces WHERE col=? AND row=?",
                                            target).fetchone()[0], cid)
-        far = next(k for k, p in cells.items() if p["owner_id"] is None and all(
+        far = next(k for k, p in cells.items() if p["owner_id"] is None
+                   and p["terrain"] in mapgen.SETTLEABLE and all(
             mapgen.hex_distance(k, q) > 3 for q, pp in cells.items() if pp["owner_id"] == cid))
         with self.assertRaises(game.GameError):
             game.settle(self.conn, self.cfg, self.fresh(a), *far)
@@ -299,6 +336,52 @@ class WarTest(Base):
                 break
         self.assertEqual(game.country(self.conn, cb)["alive"], 0)
         self.assertEqual(self.fresh(b)["country_id"], ca)
+
+
+class TerraformTest(Base):
+    def cells(self):
+        return {(p["col"], p["row"]): dict(p) for p in self.conn.execute("SELECT * FROM provinces")}
+
+    def test_land_changes_over_time(self):
+        before = self.cells()
+        rng = random.Random(11)
+        for day in range(30):
+            with tx(self.conn):
+                game.terraform.step(self.conn, self.cfg, day, rng)
+        after = self.cells()
+        changed = [k for k in before if before[k]["terrain"] != after[k]["terrain"]]
+        self.assertGreater(len(changed), 20)
+        self.assertLess(len(changed), len(before) // 4)  # меняется понемногу, а не всё сразу
+        for k, p in after.items():
+            self.assertEqual(p["terrain"], mapgen.terrain_for(k[1], p["elevation"], p["moisture"],
+                                                              float(game.get_meta(self.conn, "climate"))))
+            if p["terrain"] != "ocean":
+                self.assertTrue(p["name"])  # поднявшаяся из моря земля получает имя
+
+    def test_flooded_land_is_lost_but_capital_stays(self):
+        a = self.user()
+        cid = self.found(a, "Атлантида")
+        with tx(self.conn):  # топим всю страну
+            self.conn.execute("UPDATE provinces SET elevation=-0.5 WHERE owner_id=?", (cid,))
+        with tx(self.conn):
+            res = game.terraform.step(self.conn, self.cfg, 1, random.Random(1))
+        rows = self.conn.execute("SELECT * FROM provinces WHERE owner_id=?", (cid,)).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["capital"])
+        self.assertNotEqual(rows[0]["terrain"], "ocean")
+        self.assertTrue(res["sunk"])
+        self.assertTrue(all(c == cid for c, _ in res["sunk"]))
+
+    def test_tick_reports_land_news(self):
+        a = self.user()
+        cid = self.found(a, "Венеция")
+        with tx(self.conn):
+            self.conn.execute("UPDATE provinces SET elevation=-0.5 WHERE owner_id=? AND capital=0", (cid,))
+        _, items = game.tick(self.conn, self.cfg, random.Random(2), force=True)
+        text = "\n".join(items)
+        self.assertIn("Море поглотило", text)
+        self.assertIn("Планета меняется", text)
+        self.assertTrue(game.country(self.conn, cid)["alive"])
 
 
 class TickTest(Base):

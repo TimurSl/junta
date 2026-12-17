@@ -5,8 +5,6 @@ let tab = "me";
 let selected = null;   // выбранная страна
 let cell = null;       // выбранная клетка {col,row}
 
-const TERRAIN_COLOR = { plain: "#4a5a43", forest: "#33503a", hills: "#5e5544", swamp: "#3c4d4a" };
-
 // ---------------------------------------------------------------- utils
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
@@ -20,12 +18,6 @@ function h(tag, attrs, ...kids) {
     if (kid === null || kid === undefined || kid === false) continue;
     el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   }
-  return el;
-}
-const svgNS = "http://www.w3.org/2000/svg";
-function s(tag, attrs) {
-  const el = document.createElementNS(svgNS, tag);
-  for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, v);
   return el;
 }
 function toast(msg, err) {
@@ -56,112 +48,384 @@ async function act(path, body, okMsg) {
 }
 const C = (id) => S.countries.find((c) => c.id === id);
 const cn = (id) => { const c = C(id); return c ? `${c.emoji} ${c.name}` : "?"; };
+
+
+// ---------------------------------------------------------------- карта
+// Карта приходит отдельно (/api/map): строка местности, хозяева клеток, столицы, имена.
+let M = null;          // {w, h, t, o, n, cap, capSet}
+let mapEtag = null;
+let view = null;       // {x, y, s}: левый верхний угол в единицах мира и масштаб (px на радиус гекса)
+const SQ3 = Math.sqrt(3);
+const TERRAIN_COLOR = {
+  o: "#1b2d44", c: "#25425f", i: "#e3eaee", t: "#8d9a88", g: "#3f5e49", p: "#a3ab6c", f: "#3d7445",
+  w: "#4d6a5b", d: "#d9c18c", s: "#bca95c", j: "#2c7438", h: "#8b7b5b", m: "#a49c93",
+};
+let CODE2T = {};
+
 const key = (col, row) => `${col},${row}`;
+const mod = (a, n) => ((a % n) + n) % n;
 
-// гексы «odd-r»: соседи и расстояние, как на сервере
+// гексы «odd-r», замкнутые по долготе: как на сервере
+const DIRS_EVEN = [[1, 0], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1]];  // В, ЮВ, ЮЗ, З, СЗ, СВ
+const DIRS_ODD = [[1, 0], [1, 1], [0, 1], [-1, 0], [0, -1], [1, -1]];
 function neighbors(col, row) {
-  const d = row % 2 === 0
-    ? [[1, 0], [-1, 0], [0, -1], [-1, -1], [0, 1], [-1, 1]]
-    : [[1, 0], [-1, 0], [1, -1], [0, -1], [1, 1], [0, 1]];
-  return d.map(([dc, dr]) => [col + dc, row + dr]);
-}
-function axial(col, row) { return [col - (row - (row & 1)) / 2, row]; }
-function hexDist(a, b) {
-  const [q1, r1] = axial(a[0], a[1]), [q2, r2] = axial(b[0], b[1]);
-  const dq = q1 - q2, dr = r1 - r2;
-  return Math.max(Math.abs(dq), Math.abs(dr), Math.abs(dq + dr));
-}
-function cellsMap() { return new Map(S.provinces.map((p) => [key(p.col, p.row), p])); }
-
-// клетки, где сейчас можно основать страну
-function foundable() {
-  const owned = S.provinces.filter((p) => p.owner !== null).map((p) => [p.col, p.row]);
-  const ok = new Set();
-  for (const p of S.provinces) {
-    if (p.owner !== null) continue;
-    if (owned.every((o) => hexDist(o, [p.col, p.row]) >= S.settle_distance)) ok.add(key(p.col, p.row));
+  const out = [];
+  for (const [dc, dr] of (row & 1 ? DIRS_ODD : DIRS_EVEN)) {
+    const r = row + dr;
+    if (r >= 0 && r < M.h) out.push([mod(col + dc, M.w), r]);
   }
-  return ok;
+  return out;
+}
+const idx = (col, row) => row * M.w + col;
+function cellAt(col, row) {
+  if (!M || row < 0 || row >= M.h) return null;
+  col = mod(col, M.w);
+  const i = idx(col, row), code = M.t[i];
+  return { col, row, name: M.n[i], code, terrain: CODE2T[code], owner: M.o[i] || null, capital: M.capSet.has(i) };
+}
+const settleableCode = (code) => S.settleable.includes(CODE2T[code]);
+
+let foundCache = null;
+// клетки, где сейчас можно основать страну: дальше settle_distance от любой страны
+function foundable() {
+  if (foundCache) return foundCache;
+  const blocked = new Uint8Array(M.w * M.h);
+  let frontier = [];
+  for (let i = 0; i < M.o.length; i++) if (M.o[i]) { blocked[i] = 1; frontier.push(i); }
+  for (let d = 1; d < S.settle_distance; d++) {
+    const next = [];
+    for (const i of frontier) {
+      for (const [c, r] of neighbors(i % M.w, Math.floor(i / M.w))) {
+        const j = idx(c, r);
+        if (!blocked[j]) { blocked[j] = 1; next.push(j); }
+      }
+    }
+    frontier = next;
+  }
+  const ok = new Set();
+  for (let i = 0; i < M.o.length; i++) if (!blocked[i] && settleableCode(M.t[i])) ok.add(i);
+  return (foundCache = ok);
 }
 // свободные клетки рядом с моей страной
 function settleable() {
   const ok = new Set();
-  if (!S.me || !S.me.is_ruler) return ok;
-  const at = cellsMap();
-  for (const p of S.provinces) {
-    if (p.owner !== null) continue;
-    if (neighbors(p.col, p.row).some(([c, r]) => { const q = at.get(key(c, r)); return q && q.owner === S.me.country; })) {
-      ok.add(key(p.col, p.row));
-    }
+  if (!S.me || !S.me.is_ruler || !M) return ok;
+  for (let i = 0; i < M.o.length; i++) {
+    if (M.o[i] || !settleableCode(M.t[i])) continue;
+    if (neighbors(i % M.w, Math.floor(i / M.w)).some(([c, r]) => M.o[idx(c, r)] === S.me.country)) ok.add(i);
   }
   return ok;
 }
+function hints() {
+  if (!S.me || !M) return new Set();
+  return S.me.country ? settleable() : foundable();
+}
 
-// ---------------------------------------------------------------- map
+async function loadMap() {
+  const r = await fetch("/api/map", { cache: "no-cache" });
+  if (!r.ok) throw new Error("Карта не загрузилась");
+  const etag = r.headers.get("ETag");
+  if (M && etag && etag === mapEtag) return false;
+  const m = await r.json();
+  m.capSet = new Set(m.cap);
+  M = m;
+  mapEtag = etag;
+  foundCache = null;
+  return true;
+}
+
+const canvas = () => document.getElementById("map");
+const worldH = () => 1.5 * (M.h - 1) + 2;   // от -1 до 1.5*(h-1)+1
+const periodW = () => SQ3 * M.w;
+function viewport() {
+  const cv = canvas();
+  return [cv.clientWidth, cv.clientHeight];
+}
+function minScale() {
+  const [W, H] = viewport();
+  return Math.max(1.2, Math.min(H / worldH(), W / periodW()));
+}
+function clampView() {
+  const [W, H] = viewport();
+  view.s = Math.min(48, Math.max(minScale(), view.s));
+  view.x = mod(view.x, periodW());
+  const vh = H / view.s, wh = worldH();
+  view.y = vh >= wh ? -1 - (vh - wh) / 2 : Math.min(Math.max(view.y, -1), -1 + wh - vh);
+}
+function centreOn(col, row, s) {
+  const [W, H] = viewport();
+  if (s) view.s = s;
+  view.x = SQ3 * (col + 0.5 * (row & 1)) - W / 2 / view.s;
+  view.y = 1.5 * row - H / 2 / view.s;
+  clampView();
+}
+function fitWorld() {
+  const [W, H] = viewport();
+  view.s = minScale();
+  view.x = periodW() / 2 - W / 2 / view.s;
+  view.y = 0;
+  clampView();
+}
+function capitalOf(cid) {
+  for (const i of M.cap) if (M.o[i] === cid) return [i % M.w, Math.floor(i / M.w)];
+  return null;
+}
+function initView() {
+  view = { x: 0, y: 0, s: 1 };
+  const cap = S.me && S.me.country ? capitalOf(S.me.country) : null;
+  if (cap) centreOn(cap[0], cap[1], 14); else fitWorld();
+}
+
+// экранная точка → клетка
+function cellFromPoint(px, py) {
+  const wx = view.x + px / view.s, wy = view.y + py / view.s;
+  const q = SQ3 / 3 * wx - wy / 3, r = 2 / 3 * wy;
+  let x = q, z = r, y = -x - z;
+  let rx = Math.round(x), rz = Math.round(z), ry = Math.round(y);
+  const dx = Math.abs(rx - x), dy = Math.abs(ry - y), dz = Math.abs(rz - z);
+  if (dx > dy && dx > dz) rx = -ry - rz; else if (dy <= dz) rz = -rx - ry;
+  const row = rz, col = rx + (row - (row & 1)) / 2;
+  return cellAt(col, row);
+}
+
+let drawQueued = false;
 function drawMap() {
-  const svg = document.getElementById("map");
-  svg.replaceChildren();
-  const R = 15, W = Math.sqrt(3) * R, H = 1.5 * R;
-  svg.setAttribute("viewBox", `0 0 ${W * (S.width + 0.5) + 4} ${H * (S.height - 1) + 2 * R + 4}`);
+  if (drawQueued) return;
+  drawQueued = true;
+  requestAnimationFrame(() => { drawQueued = false; paint(); });
+}
+
+const CORNERS = [0, 1, 2, 3, 4, 5].map((i) => {
+  const a = Math.PI / 180 * (60 * i - 30);
+  return [Math.cos(a), Math.sin(a)];
+});
+function paint() {
+  if (!M || !S) return;
+  const cv = canvas(), dpr = window.devicePixelRatio || 1;
+  const [W, H] = viewport();
+  if (!view) initView();
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+    clampView();
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = TERRAIN_COLOR.o;
+  ctx.fillRect(0, 0, W, H);
+  const s = view.s, R = s * 1.02;
+  const r0 = Math.max(0, Math.floor((view.y - 1) / 1.5)), r1 = Math.min(M.h - 1, Math.ceil((view.y + H / s + 1) / 1.5));
+  const c0 = Math.floor(view.x / SQ3) - 1, c1 = Math.ceil((view.x + W / s) / SQ3) + 1;
+  const visible = [];   // [col (без заворота), row, i, sx, sy]
+  const paths = new Map();
+  const add = (color, sx, sy, rad) => {
+    let p = paths.get(color);
+    if (!p) paths.set(color, (p = new Path2D()));
+    p.moveTo(sx + rad * CORNERS[0][0], sy + rad * CORNERS[0][1]);
+    for (let k = 1; k < 6; k++) p.lineTo(sx + rad * CORNERS[k][0], sy + rad * CORNERS[k][1]);
+    p.closePath();
+  };
+  for (let r = r0; r <= r1; r++) {
+    const sy = (1.5 * r - view.y) * s;
+    for (let c = c0; c <= c1; c++) {
+      const i = idx(mod(c, M.w), r);
+      const sx = (SQ3 * (c + 0.5 * (r & 1)) - view.x) * s;
+      visible.push([c, r, i, sx, sy]);
+      const code = M.t[i];
+      if (code !== "o") add(TERRAIN_COLOR[code], sx, sy, R);
+    }
+  }
+  for (const [color, p] of paths) { ctx.fillStyle = color; ctx.fill(p); }
+  // страны поверх местности, полупрозрачно, чтобы рельеф читался
+  const own = new Map();
+  for (const [, , i, sx, sy] of visible) {
+    const o = M.o[i];
+    if (!o) continue;
+    const c = C(o);
+    if (!c) continue;
+    let p = own.get(c.color);
+    if (!p) own.set(c.color, (p = new Path2D()));
+    p.moveTo(sx + R * CORNERS[0][0], sy + R * CORNERS[0][1]);
+    for (let k = 1; k < 6; k++) p.lineTo(sx + R * CORNERS[k][0], sy + R * CORNERS[k][1]);
+    p.closePath();
+  }
+  ctx.globalAlpha = 0.72;
+  for (const [color, p] of own) { ctx.fillStyle = color; ctx.fill(p); }
+  ctx.globalAlpha = 1;
+  // границы стран и линии фронта
   const myC = S.me ? S.me.country : null;
-  const hint = S.me && !myC ? foundable() : settleable();
-  const tip = document.getElementById("tooltip");
-  const centre = (p) => [W * (p.col + (p.row % 2 ? 1 : 0.5)) + 2, H * p.row + R + 2];
-  for (const p of S.provinces) {
-    const [cx, cy] = centre(p);
-    const pts = [];
-    for (let i = 0; i < 6; i++) {
-      const a = Math.PI / 180 * (60 * i - 30);
-      pts.push(`${(cx + R * Math.cos(a)).toFixed(1)},${(cy + R * Math.sin(a)).toFixed(1)}`);
-    }
-    const c = p.owner !== null ? C(p.owner) : null;
-    const poly = s("polygon", { points: pts.join(" "), fill: c ? c.color : TERRAIN_COLOR[p.terrain] || "#445" });
-    if (c && p.owner === myC) poly.classList.add("mine");
-    if (!c) poly.classList.add("free");
-    if (hint.has(key(p.col, p.row))) poly.classList.add("hint");
-    if (cell && cell.col === p.col && cell.row === p.row) poly.classList.add("sel");
-    poly.addEventListener("mousemove", (e) => {
-      const box = svg.parentElement.getBoundingClientRect();
-      tip.textContent = `${p.capital ? "★ " : ""}${p.name} · ${S.terrain[p.terrain]}` + (c ? ` · ${c.emoji} ${c.name}` : " · ничья земля");
-      tip.style.left = (e.clientX - box.left + 12) + "px";
-      tip.style.top = (e.clientY - box.top + 12) + "px";
-      tip.classList.remove("hidden");
-    });
-    poly.addEventListener("mouseleave", () => tip.classList.add("hidden"));
-    poly.addEventListener("click", () => {
-      cell = { col: p.col, row: p.row };
-      if (c) { selected = c.id; tab = "world"; } else { tab = "me"; }
-      render();
-    });
-    svg.append(poly);
-    if (p.capital && c) {
-      const t = s("text", { x: cx, y: cy + 5, "text-anchor": "middle" });
-      t.textContent = c.emoji;
-      svg.append(t);
+  const war = new Set(S.wars.flatMap((w) => [`${w.attacker}-${w.defender}`, `${w.defender}-${w.attacker}`]));
+  const border = new Path2D(), mine = new Path2D(), front = new Path2D();
+  for (const [c, r, i, sx, sy] of visible) {
+    const o = M.o[i];
+    if (!o) continue;
+    const dirs = r & 1 ? DIRS_ODD : DIRS_EVEN;
+    for (let k = 0; k < 6; k++) {
+      const nr = r + dirs[k][1];
+      const no = nr >= 0 && nr < M.h ? M.o[idx(mod(c + dirs[k][0], M.w), nr)] : 0;
+      if (no === o) continue;
+      const a = CORNERS[k], b = CORNERS[(k + 1) % 6];
+      const target = no && war.has(`${o}-${no}`) ? front : o === myC ? mine : border;
+      target.moveTo(sx + s * a[0], sy + s * a[1]);
+      target.lineTo(sx + s * b[0], sy + s * b[1]);
     }
   }
-  // линии фронта
-  const at = cellsMap();
-  const warSet = new Set(S.wars.flatMap((w) => [`${w.attacker}-${w.defender}`, `${w.defender}-${w.attacker}`]));
-  for (const p of S.provinces) {
-    if (p.owner === null) continue;
-    for (const [c2, r2] of neighbors(p.col, p.row)) {
-      const q = at.get(key(c2, r2));
-      if (!q || q.owner === null || q.owner <= p.owner || !warSet.has(`${p.owner}-${q.owner}`)) continue;
-      const [x1, y1] = centre(p), [x2, y2] = centre(q);
-      const mx = (x1 + x2) / 2, my = (y1 + y2) / 2, dx = (y2 - y1) / 2, dy = (x1 - x2) / 2;
-      const k = R / Math.hypot(dx, dy) * 0.55;
-      svg.append(s("line", { x1: mx - dx * k, y1: my - dy * k, x2: mx + dx * k, y2: my + dy * k,
-        stroke: "#ff2d2d", "stroke-width": 3, "stroke-dasharray": "3 2" }));
+  ctx.lineCap = "round";
+  ctx.strokeStyle = "#0b0d12"; ctx.lineWidth = Math.max(1, s * 0.12); ctx.stroke(border);
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = Math.max(1.5, s * 0.2); ctx.stroke(mine);
+  ctx.strokeStyle = "#ff2d2d"; ctx.lineWidth = Math.max(2, s * 0.25); ctx.setLineDash([s * 0.3, s * 0.2]);
+  ctx.stroke(front); ctx.setLineDash([]);
+  // где можно селиться или осваивать
+  const hint = hints();
+  if (hint.size) {
+    const hp = new Path2D();
+    for (const [, , i, sx, sy] of visible) {
+      if (!hint.has(i)) continue;
+      const rad = s * 0.62;
+      hp.moveTo(sx + rad * CORNERS[0][0], sy + rad * CORNERS[0][1]);
+      for (let k = 1; k < 6; k++) hp.lineTo(sx + rad * CORNERS[k][0], sy + rad * CORNERS[k][1]);
+      hp.closePath();
+    }
+    ctx.strokeStyle = "#f4a261"; ctx.lineWidth = Math.max(1, s * 0.14); ctx.stroke(hp);
+  }
+  // выбранная клетка
+  if (cell) {
+    for (const [c, r, , sx, sy] of visible) {
+      if (mod(c, M.w) !== cell.col || r !== cell.row) continue;
+      ctx.beginPath();
+      ctx.moveTo(sx + s * CORNERS[0][0], sy + s * CORNERS[0][1]);
+      for (let k = 1; k < 6; k++) ctx.lineTo(sx + s * CORNERS[k][0], sy + s * CORNERS[k][1]);
+      ctx.closePath();
+      ctx.strokeStyle = "#fff"; ctx.lineWidth = Math.max(2, s * 0.22); ctx.stroke();
     }
   }
+  // столицы: герб, а издалека точка
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  for (const [, , i, sx, sy] of visible) {
+    if (!M.capSet.has(i) || !M.o[i]) continue;
+    const c = C(M.o[i]);
+    if (!c) continue;
+    if (s >= 7) {
+      ctx.font = `${Math.round(Math.min(s * 1.3, 40))}px system-ui, sans-serif`;
+      ctx.fillText(c.emoji, sx, sy + s * 0.05);
+    } else {
+      ctx.beginPath(); ctx.arc(sx, sy, Math.max(1.8, s * 0.5), 0, 2 * Math.PI);
+      ctx.fillStyle = "#fff"; ctx.fill();
+    }
+  }
+}
+
+function drawLegend() {
   const legend = document.getElementById("legend");
   const items = S.countries.map((c) => {
     const sw = h("span", { class: "sw" });
     sw.style.background = c.color;
-    return h("span", { class: "lg", onclick: () => { selected = c.id; tab = "world"; render(); } }, sw, `${c.emoji} ${c.name}`);
+    return h("span", { class: "lg", onclick: () => {
+      selected = c.id; tab = "world";
+      const cap = M && capitalOf(c.id);
+      if (cap && view) centreOn(cap[0], cap[1], Math.max(view.s, 10));
+      render();
+    } }, sw, `${c.emoji} ${c.name}`);
   });
   legend.replaceChildren(...(items.length ? items : [h("span", { class: "muted" }, "Стран пока нет. Земля ждёт первых поселенцев.")]));
+}
+
+// ---------------------------------------------------------------- управление картой
+function tooltipFor(p) {
+  if (!p) return "";
+  const c = p.owner ? C(p.owner) : null;
+  if (p.code === "o" || p.code === "c") return p.code === "c" ? "мелководье" : "море";
+  const inc = S.income[p.terrain];
+  return `${p.capital ? "★ " : ""}${p.name} · ${S.terrain[p.terrain]}${inc ? ` · +${inc}💰` : ""}` +
+    (c ? ` · ${c.emoji} ${c.name}` : " · ничья земля");
+}
+function selectCell(p) {
+  if (!p) return;
+  cell = { col: p.col, row: p.row };
+  if (p.owner) { selected = p.owner; tab = "world"; } else { tab = "me"; }
+  render();
+  const info = document.getElementById("cellinfo");
+  info.textContent = tooltipFor(p);
+  info.classList.toggle("hidden", !info.textContent);
+}
+function zoomAt(px, py, f) {
+  const wx = view.x + px / view.s, wy = view.y + py / view.s;
+  view.s *= f;
+  clampView();
+  view.x = wx - px / view.s;
+  view.y = wy - py / view.s;
+  clampView();
+  drawMap();
+}
+function setupMap() {
+  const cv = canvas(), tip = document.getElementById("tooltip");
+  const pts = new Map();
+  let moved = 0, pinch = null;
+  const local = (e) => { const b = cv.getBoundingClientRect(); return [e.clientX - b.left, e.clientY - b.top]; };
+  cv.addEventListener("pointerdown", (e) => {
+    if (!view) return;
+    cv.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId, local(e));
+    moved = pts.size > 1 ? 99 : 0;
+    pinch = null;
+  });
+  cv.addEventListener("pointermove", (e) => {
+    if (!view) return;
+    const [x, y] = local(e);
+    if (!pts.has(e.pointerId)) {
+      if (e.pointerType === "mouse") {
+        const text = tooltipFor(cellFromPoint(x, y));
+        tip.textContent = text;
+        tip.style.left = (x + 14) + "px";
+        tip.style.top = (y + 14) + "px";
+        tip.classList.toggle("hidden", !text);
+      }
+      return;
+    }
+    const [ox, oy] = pts.get(e.pointerId);
+    pts.set(e.pointerId, [x, y]);
+    if (pts.size === 1) {
+      moved += Math.abs(x - ox) + Math.abs(y - oy);
+      view.x -= (x - ox) / view.s;
+      view.y -= (y - oy) / view.s;
+      clampView();
+      drawMap();
+    } else if (pts.size === 2) {
+      const [[ax, ay], [bx, by]] = [...pts.values()];
+      const d = Math.hypot(ax - bx, ay - by), mx = (ax + bx) / 2, my = (ay + by) / 2;
+      if (pinch) {
+        view.x -= (mx - pinch.mx) / view.s;
+        view.y -= (my - pinch.my) / view.s;
+        zoomAt(mx, my, d / pinch.d);
+      }
+      pinch = { d, mx, my };
+    }
+  });
+  const up = (e) => {
+    if (!pts.has(e.pointerId)) return;
+    const [x, y] = pts.get(e.pointerId);
+    pts.delete(e.pointerId);
+    pinch = null;
+    if (pts.size === 0 && moved < 8 && e.type === "pointerup") selectCell(cellFromPoint(x, y));
+  };
+  cv.addEventListener("pointerup", up);
+  cv.addEventListener("pointercancel", up);
+  cv.addEventListener("pointerleave", () => tip.classList.add("hidden"));
+  cv.addEventListener("wheel", (e) => {
+    if (!view) return;
+    e.preventDefault();
+    const [x, y] = local(e);
+    zoomAt(x, y, Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
+  }, { passive: false });
+  const [W, H] = [() => viewport()[0], () => viewport()[1]];
+  document.getElementById("zoom-in").addEventListener("click", () => view && zoomAt(W() / 2, H() / 2, 1.5));
+  document.getElementById("zoom-out").addEventListener("click", () => view && zoomAt(W() / 2, H() / 2, 1 / 1.5));
+  document.getElementById("zoom-world").addEventListener("click", () => { if (view) { fitWorld(); drawMap(); } });
+  document.getElementById("zoom-home").addEventListener("click", () => {
+    const cap = S && S.me && S.me.country && capitalOf(S.me.country);
+    if (cap) { centreOn(cap[0], cap[1], 14); drawMap(); } else toast("У тебя пока нет страны");
+  });
+  new ResizeObserver(() => { if (view) clampView(); drawMap(); }).observe(cv);
 }
 
 // ---------------------------------------------------------------- header
@@ -240,15 +504,14 @@ function foundPanel() {
   const out = [h("h2", {}, "Ты пока нигде не живёшь")];
   out.push(h("p", {}, "Выбери свободную клетку на карте (подсвечены) и основай там свою маленькую страну. " +
     "Или вступи в чужую."));
-  const free = cell && foundable().has(key(cell.col, cell.row));
-  const at = cellsMap();
-  const where = free ? at.get(key(cell.col, cell.row)) : null;
+  const free = cell && M && foundable().has(idx(cell.col, cell.row));
+  const where = free ? cellAt(cell.col, cell.row) : null;
   const name = h("input", { placeholder: "название страны", maxlength: 30 });
   const emoji = h("select", {}, ...S.emojis.map((e) => h("option", { value: e }, e)));
   emoji.selectedIndex = Math.floor(Math.random() * S.emojis.length);
   out.push(h("h3", {}, "Основать страну"));
   out.push(h("div", {}, where ? `Место: ${where.name} (${S.terrain[where.terrain]})` :
-    me.free_spots ? "Место: случайное, или кликни по подсвеченной клетке" : "Свободной земли не осталось"));
+    me.free_spots ? "Место: случайное, или нажми на клетку с оранжевым контуром" : "Свободной земли не осталось"));
   out.push(h("div", { class: "row" }, emoji, name,
     h("button", { class: "btn primary", disabled: !me.free_spots, onclick: async () => {
       const body = { name: name.value, emoji: emoji.value };
@@ -337,12 +600,12 @@ function panelRuler(c) {
   const out = [h("h3", {}, "👑 Пульт правителя")];
   // освоение земли
   const can = settleable();
-  const target = cell && can.has(key(cell.col, cell.row)) ? cellsMap().get(key(cell.col, cell.row)) : null;
+  const target = cell && can.has(idx(cell.col, cell.row)) ? cellAt(cell.col, cell.row) : null;
   out.push(h("div", {}, `Освоить соседнюю клетку: ${me.settle_cost} золота, осталось сегодня ${me.settle_left}.`));
   out.push(h("div", { class: "row" },
     target ? h("button", { class: "btn primary", disabled: me.settle_left <= 0 || c.gold < me.settle_cost,
       onclick: async () => { if (await act("/api/ruler/settle", { col: target.col, row: target.row }, "Земля освоена")) cell = null; } },
-      `Освоить ${target.name}`) : h("span", { class: "muted" }, can.size ? "Кликни по подсвеченной клетке у границы." : "Свободной земли рядом нет.")));
+      `Освоить ${target.name}`) : h("span", { class: "muted" }, can.size ? "Нажми на клетку с оранжевым контуром у границы." : "Свободной земли рядом нет.")));
 
   const tax = h("select", {}, ...S.tax_options.map((t) => h("option", { value: t, selected: t === c.tax }, `налог ${t}%`)));
   const mil = h("select", {}, ...S.military_options.map((t) => h("option", { value: t, selected: t === c.military }, `на армию ${t}%`)));
@@ -413,11 +676,16 @@ function panelHelp() {
   const bot = S.bot ? `@${S.bot}` : "бот игры";
   return [h("h2", {}, "Как играть"), h("ul", {},
     h("li", {}, "Входишь через Telegram. Один Telegram-аккаунт — один игрок."),
+    h("li", {}, S.world === "earth" ? "Мир — планета в форме Земли: материки знакомые, а рельеф и климат свои. Карта замкнута, за правым краем снова левый."
+      : "Мир — случайная планета. Карта замкнута, за правым краем снова левый."),
     h("li", {}, `Селишься на свободной земле не ближе ${S.settle_distance} клеток от других и основываешь страну. Ты её первый правитель.`),
     h("li", {}, "Правитель тратит золото, чтобы осваивать соседние клетки, ставит налоги, бюджет армии и решает, пускать ли новых граждан."),
     h("li", {}, "Каждый день граждане отмечаются: работа даёт золото, служба даёт солдат, агитация поднимает счастье."),
     h("li", {}, `Раз в ${S.term_days} дня граждане выбирают правителя. Петиция с 3 подписями и большинством активных свергает его досрочно.`),
     h("li", {}, "Когда границы сойдутся, можно воевать с соседями, мириться и заключать союзы. Победитель забирает пограничные клетки."),
+    h("li", {}, "Земля кормит казну: степь +4 золота в день, лес и саванна +3, тайга, джунгли и холмы +2, болото, тундра, пустыня и горы +1. Ледник ничего не даёт, а на море и леднике селиться нельзя."),
+    h("li", {}, "В горах, холмах, джунглях и болотах наступление часто застревает. Защищаться там проще."),
+    h("li", {}, "Планета живёт: каждый ход у берегов земля поднимается или уходит под воду, ползут пустыни и ледники, иногда из моря вырастает вулканический остров. Твоя земля держится крепче ничьей, а столица не тонет никогда."),
     h("li", {}, "Страна без граждан или без смен 7 дней разваливается, земля снова свободна."),
     h("li", {}, `Раз в день проходит ход. Вестник мира приходит в Telegram-канал, а ${bot} присылает личную сводку.`),
     h("li", {}, "Голосовать можно через сутки после регистрации и переезда.")),
@@ -427,6 +695,7 @@ function panelHelp() {
 function render() {
   if (!S) return;
   drawUser();
+  drawLegend();
   drawMap();
   for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("active", b.dataset.tab === tab);
   const panel = document.getElementById("panel");
@@ -436,7 +705,14 @@ function render() {
 }
 
 async function refresh() {
-  try { S = await api("/api/state"); render(); } catch (e) { toast(e.message, true); }
+  try {
+    S = await api("/api/state");
+    CODE2T = Object.fromEntries(Object.entries(S.terrain_codes).map(([t, c]) => [c, t]));
+    CODE2T.c = "ocean";
+    foundCache = null;
+    await loadMap();
+    render();
+  } catch (e) { toast(e.message, true); }
 }
 
 // игра открыта внутри Telegram как Mini App: входим автоматически
@@ -453,6 +729,7 @@ function tryWebApp() {
   document.head.append(sc);
 }
 
+setupMap();
 for (const b of document.querySelectorAll("#tabs button")) {
   b.addEventListener("click", () => { tab = b.dataset.tab; render(); });
 }

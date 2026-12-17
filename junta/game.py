@@ -4,7 +4,7 @@ import random
 import re
 import time
 
-from . import auth, mapgen
+from . import auth, mapgen, terraform
 from .db import current_day, get_meta, set_meta, tx
 
 DUTIES = {
@@ -14,7 +14,12 @@ DUTIES = {
 }
 TAX_OPTIONS = (10, 25, 50)
 MILITARY_OPTIONS = (0, 25, 50, 75)
-TERRAIN_INCOME = {"plain": 4, "forest": 3, "hills": 2, "swamp": 1}
+TERRAIN_INCOME = {
+    "plain": 4, "forest": 3, "savanna": 3, "jungle": 2, "taiga": 2, "hills": 2,
+    "swamp": 1, "tundra": 1, "desert": 1, "mountains": 1, "ice": 0, "ocean": 0,
+}
+# шанс, что наступление застрянет на этой местности
+TERRAIN_DEFENCE = {"hills": 0.3, "mountains": 0.5, "jungle": 0.2, "swamp": 0.2}
 SOLDIER_PRICE = 5
 SLOGAN_MAX = 80
 DECREE_MAX = 140
@@ -88,17 +93,23 @@ def _cells(conn):
     return {(p["col"], p["row"]): p for p in conn.execute("SELECT * FROM provinces")}
 
 
-def neighbours_of(conn, cid):
-    cells = _cells(conn)
-    out = set()
+def neighbour_map(cells):
+    """Соседи всех стран разом: {страна: {соседи}}."""
+    out = {}
     for (c, r), p in cells.items():
-        if p["owner_id"] != cid:
+        cid = p["owner_id"]
+        if cid is None:
             continue
+        mine = out.setdefault(cid, set())
         for n in mapgen.neighbors(c, r):
             q = cells.get(n)
             if q is not None and q["owner_id"] not in (None, cid):
-                out.add(q["owner_id"])
+                mine.add(q["owner_id"])
     return out
+
+
+def neighbours_of(conn, cid):
+    return neighbour_map(_cells(conn)).get(cid, set())
 
 
 def border_provinces(conn, loser, winner):
@@ -120,7 +131,8 @@ def free_spots(conn, distance):
         nxt -= blocked
         blocked |= nxt
         frontier = nxt
-    return [p for k, p in cells.items() if p["owner_id"] is None and k not in blocked]
+    return [p for k, p in cells.items()
+            if p["owner_id"] is None and k not in blocked and p["terrain"] in mapgen.SETTLEABLE]
 
 
 def at_war(conn, a, b):
@@ -252,7 +264,7 @@ def found_country(conn, cfg, user, name, emoji=None, col=None, row=None, rng=Non
         conn.execute("UPDATE provinces SET owner_id=?, capital=1 WHERE id=?", (cid, spot["id"]))
         cells = _cells(conn)
         extra = [cells[n] for n in mapgen.neighbors(spot["col"], spot["row"])
-                 if n in cells and cells[n]["owner_id"] is None]
+                 if n in cells and cells[n]["owner_id"] is None and cells[n]["terrain"] in mapgen.SETTLEABLE]
         rng.shuffle(extra)
         for p in extra[:START_EXTRA_CELLS]:
             conn.execute("UPDATE provinces SET owner_id=? WHERE id=?", (cid, p["id"]))
@@ -399,8 +411,10 @@ def settle(conn, cfg, user, col, row):
             raise GameError(f"За ход можно освоить не больше {cfg.settle_per_day} клеток")
         cells = _cells(conn)
         p = cells.get((col, row))
-        if p is None:
+        if p is None or p["terrain"] == "ocean":
             raise GameError("Это море. Рыбы против")
+        if p["terrain"] not in mapgen.SETTLEABLE:
+            raise GameError("На леднике жить нельзя, только пингвинам")
         if p["owner_id"] is not None:
             raise GameError("Эта земля уже чья-то. Её можно только завоевать")
         if not any(cells.get(n) is not None and cells[n]["owner_id"] == c["id"]
@@ -606,11 +620,12 @@ def _wars(conn, day, counts, rng, out):
             border = border_provinces(conn, lose, win)
             if not border:
                 break
-            # горы берутся последними, столица — самой последней
-            border.sort(key=lambda p: (p["capital"], p["terrain"] == "hills", rng.random()))
+            # горы и холмы берутся последними, столица — самой последней
+            border.sort(key=lambda p: (p["capital"], TERRAIN_DEFENCE.get(p["terrain"], 0), rng.random()))
             p = border[0]
-            if p["terrain"] == "hills" and rng.random() < 0.3:
-                out.append(f"⛰ Армия страны {cname(conn, win)} застряла в холмах у {p['name']}.")
+            if rng.random() < TERRAIN_DEFENCE.get(p["terrain"], 0):
+                where = mapgen.TERRAIN[p["terrain"]]
+                out.append(f"⛰ Армия страны {cname(conn, win)} застряла у {p['name']} ({where}).")
                 break
             conn.execute("UPDATE provinces SET owner_id=?, capital=0 WHERE id=?", (win, p["id"]))
             taken.append(p["name"])
@@ -699,6 +714,44 @@ def _ruins(conn, cfg, day, out):
                                           f"стояла без дела и развалилась. Её земли снова свободны.")
 
 
+def _land(conn, cfg, day, rng, out):
+    """Терраформирование и его последствия для стран."""
+    res = terraform.step(conn, cfg, day, rng)
+    out.extend(res["events"])
+    lost = {}
+    for cid, name in res["sunk"]:
+        lost.setdefault(cid, []).append(name)
+    for cid, names in lost.items():
+        out.append(f"🌊 Море поглотило {', '.join(names)}: страна {cname(conn, cid)} "
+                   f"теряет {len(names)} {_plural(len(names), 'клетку', 'клетки', 'клеток')}.")
+    frozen = {}
+    for cid, name in res["frozen"]:
+        frozen.setdefault(cid, []).append(name)
+    for cid, names in frozen.items():
+        out.append(f"🧊 Ледник накрыл {', '.join(names)} в стране {cname(conn, cid)}. Дохода оттуда больше нет.")
+    n = res["counts"]
+    parts = []
+    if n["sunk"]:
+        parts.append(f"под воду {_plural(n['sunk'], 'ушла', 'ушли', 'ушли')} {n['sunk']} "
+                     f"{_plural(n['sunk'], 'клетка', 'клетки', 'клеток')}")
+    if n["rose"]:
+        parts.append(f"из моря {_plural(n['rose'], 'поднялась', 'поднялись', 'поднялись')} {n['rose']}")
+    if n["changed"]:
+        parts.append(f"местность сменилась на {n['changed']}")
+    if parts:
+        out.append("🌍 Планета меняется: " + ", ".join(parts) + ".")
+    for cid in lost:
+        if country(conn, cid)["alive"] and provinces_of(conn, cid) == 0:
+            _collapse(conn, cid, day, f"🌊 Страна {cname(conn, cid)} целиком ушла под воду.")
+
+
+def _plural(n, one, few, many):
+    n = abs(n) % 100
+    if 10 < n < 20:
+        return many
+    return one if n % 10 == 1 else few if 2 <= n % 10 <= 4 else many
+
+
 def _events(conn, rng, out):
     alive = [r["id"] for r in conn.execute("SELECT id FROM countries WHERE alive=1")]
     if not alive:
@@ -730,6 +783,7 @@ def tick(conn, cfg, rng=None, force=False):
         _wars(conn, day, counts, rng, out)
         _impeachments(conn, day, out)
         _ruins(conn, cfg, day, out)
+        _land(conn, cfg, day, rng, out)
         _events(conn, rng, out)
         _elections(conn, cfg, day + 1, rng, out)
         for text in out:
@@ -766,7 +820,9 @@ def news_for_day(conn, day):
 
 # ---------------------------------------------------------------- состояние для сайта и бота
 
-def country_info(conn, c):
+def country_info(conn, c, neighbours=None):
+    if neighbours is None:
+        neighbours = neighbours_of(conn, c["id"])
     return {
         "id": c["id"], "name": c["name"], "emoji": c["emoji"], "color": c["color"],
         "gold": c["gold"], "soldiers": c["soldiers"], "happiness": c["happiness"],
@@ -774,32 +830,50 @@ def country_info(conn, c):
         "open_borders": bool(c["open_borders"]), "founded_day": c["founded_day"],
         "ruler": ruler_name(conn, c), "ruler_id": c["ruler_id"],
         "citizens": citizens(conn, c["id"]), "provinces": provinces_of(conn, c["id"]),
-        "neighbours": sorted(neighbours_of(conn, c["id"])), "allies": allies_of(conn, c["id"]),
+        "neighbours": sorted(neighbours), "allies": allies_of(conn, c["id"]),
     }
 
 
 def public_state(conn, cfg, user=None):
     day = current_day(conn)
-    countries = [country_info(conn, c) for c in
+    nmap = neighbour_map(_cells(conn))
+    countries = [country_info(conn, c, nmap.get(c["id"], set())) for c in
                  conn.execute("SELECT * FROM countries WHERE alive=1 ORDER BY id").fetchall()]
-    provinces = [dict(id=p["id"], col=p["col"], row=p["row"], name=p["name"], terrain=p["terrain"],
-                      owner=p["owner_id"], capital=bool(p["capital"]))
-                 for p in conn.execute("SELECT * FROM provinces")]
     wars = [dict(attacker=w["attacker"], defender=w["defender"], since=w["started_day"])
             for w in conn.execute("SELECT * FROM wars")]
     newsrows = [dict(day=n["day"], kind=n["kind"], text=n["text"])
                 for n in conn.execute("SELECT * FROM news ORDER BY id DESC LIMIT 60")]
     state = {
         "day": day, "width": mapgen.WIDTH, "height": mapgen.HEIGHT,
-        "countries": countries, "provinces": provinces, "wars": wars, "news": newsrows,
+        "world": get_meta(conn, "world", "earth"), "climate": float(get_meta(conn, "climate", "0")),
+        "countries": countries, "wars": wars, "news": newsrows,
         "duties": DUTIES, "tax_options": TAX_OPTIONS, "military_options": MILITARY_OPTIONS,
-        "emojis": mapgen.EMOJIS, "terrain": mapgen.TERRAIN, "term_days": cfg.term_days,
+        "emojis": mapgen.EMOJIS, "terrain": mapgen.TERRAIN, "terrain_codes": mapgen.CODE,
+        "income": TERRAIN_INCOME, "settleable": sorted(mapgen.SETTLEABLE), "term_days": cfg.term_days,
         "settle_distance": cfg.settle_distance,
         "bot": cfg.telegram_bot_username, "dev_login": cfg.dev_login, "me": None,
     }
     if user is not None:
         state["me"] = _me(conn, cfg, user, day)
     return state
+
+
+def map_state(conn):
+    """Вся карта в сжатом виде: строка местности, хозяева, столицы и имена суши."""
+    rows = conn.execute("SELECT col,row,name,terrain,elevation,owner_id,capital FROM provinces "
+                        "ORDER BY row, col").fetchall()
+    terrain, owners, names, capitals = [], [], [], []
+    for i, p in enumerate(rows):
+        code = mapgen.CODE[p["terrain"]]
+        if code == "o" and p["elevation"] > -0.15:
+            code = "c"  # мелководье, рисуется светлее
+        terrain.append(code)
+        owners.append(p["owner_id"] or 0)
+        names.append(p["name"])
+        if p["capital"]:
+            capitals.append(i)
+    return {"w": mapgen.WIDTH, "h": mapgen.HEIGHT, "t": "".join(terrain), "o": owners,
+            "n": names, "cap": capitals}
 
 
 def _me(conn, cfg, user, day):

@@ -16,6 +16,8 @@ self: {
       JUNTA_SECURE_COOKIE = lib.boolToString (cfg.domain != null);
       JUNTA_PUBLIC_URL = cfg.publicUrl;
       JUNTA_SEED = toString cfg.seed;
+      JUNTA_WORLD = cfg.world;
+      JUNTA_TERRAFORM_PATCHES = toString cfg.terraformPatches;
       JUNTA_TERM_DAYS = toString cfg.termDays;
       JUNTA_VOTE_MIN_AGE_HOURS = toString cfg.voteMinAgeHours;
       JUNTA_NEW_ACCOUNTS_PER_HOUR = toString cfg.newAccountsPerHour;
@@ -104,6 +106,18 @@ in {
       type = types.int;
       default = 1337;
       description = "Сид карты. Действует только при первом запуске.";
+    };
+
+    world = mkOption {
+      type = types.enum ["earth" "random"];
+      default = "earth";
+      description = "Вид мира при первом запуске: материки Земли или случайная планета.";
+    };
+
+    terraformPatches = mkOption {
+      type = types.ints.unsigned;
+      default = 4;
+      description = "Сколько пятен рельефа и влажности меняется за ход. 0 выключает дрейф берегов.";
     };
 
     termDays = mkOption {

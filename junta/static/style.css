@@ -12,17 +12,17 @@ header { display: flex; justify-content: space-between; align-items: center; pad
 main { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 0; min-height: calc(100vh - 54px); }
 @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
 .mapwrap { position: relative; padding: 12px; background: var(--sea); }
-#map { width: 100%; height: auto; display: block; }
-#map polygon { stroke: #0b0d12; stroke-width: 1.2; cursor: pointer; transition: filter .1s; }
-#map polygon:hover { filter: brightness(1.25); }
-#map polygon.mine { stroke: #fff; stroke-width: 2.4; }
-#map polygon.free { stroke: #26332a; stroke-width: .8; }
-#map polygon.hint { stroke: #f4a261; stroke-width: 1.6; stroke-dasharray: 3 2; }
-#map polygon.sel { stroke: #fff; stroke-width: 2.6; stroke-dasharray: none; }
+#map { width: 100%; height: min(72vh, 760px); display: block; border-radius: 8px; touch-action: none;
+       cursor: grab; background: #1b2d44; }
+#map:active { cursor: grabbing; }
+@media (max-width: 900px) { #map { height: 58vh; } }
+#mapctl { position: absolute; top: 20px; right: 20px; display: flex; flex-direction: column; gap: 6px; }
+#mapctl .btn { width: 40px; height: 40px; padding: 0; font-size: 18px; background: #1d2029e6; }
+#cellinfo { position: absolute; left: 20px; top: 20px; background: #000c; padding: 6px 10px; border-radius: 6px;
+            font-size: 13px; max-width: calc(100% - 40px); pointer-events: none; }
 #legend .lg { cursor: pointer; }
 #tg-widget { min-height: 44px; margin: 6px 0; }
 a { color: var(--accent); }
-#map text { pointer-events: none; font-size: 11px; }
 #tooltip { position: absolute; background: #000c; padding: 6px 10px; border-radius: 6px; pointer-events: none;
            font-size: 13px; white-space: nowrap; }
 #legend { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 10px; font-size: 13px; }

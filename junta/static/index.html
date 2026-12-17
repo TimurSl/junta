@@ -13,8 +13,15 @@
   </header>
   <main>
     <section class="mapwrap">
-      <svg id="map" role="img" aria-label="Карта мира"></svg>
+      <canvas id="map" role="img" aria-label="Карта мира"></canvas>
+      <div id="mapctl">
+        <button id="zoom-in" class="btn" title="Приблизить">+</button>
+        <button id="zoom-out" class="btn" title="Отдалить">−</button>
+        <button id="zoom-home" class="btn" title="К моей стране">🏠</button>
+        <button id="zoom-world" class="btn" title="Весь мир">🌍</button>
+      </div>
       <div id="tooltip" class="hidden"></div>
+      <div id="cellinfo" class="hidden"></div>
       <div id="legend"></div>
     </section>
     <aside>

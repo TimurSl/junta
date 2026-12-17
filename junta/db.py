@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS provinces (
     row INTEGER NOT NULL,
     name TEXT NOT NULL,
     terrain TEXT NOT NULL,
+    elevation REAL NOT NULL DEFAULT 0,
+    moisture REAL NOT NULL DEFAULT 0.5,
     owner_id INTEGER REFERENCES countries(id),
     capital INTEGER NOT NULL DEFAULT 0,
     UNIQUE (col, row)
@@ -197,19 +199,25 @@ def init(conn, cfg):
     """Создаёт схему и мир, если его ещё нет. Повторный вызов безопасен."""
     conn.executescript(SCHEMA)
     if get_meta(conn, "initialized") == "1":
+        if get_meta(conn, "world") is None:
+            raise RuntimeError("База от старой версии с маленькой картой. Удали её, мир создастся заново")
         return False
     with tx(conn):
-        for p in mapgen.generate(cfg.seed):
-            conn.execute(
-                "INSERT INTO provinces(col,row,name,terrain) VALUES(?,?,?,?)",
-                (p["col"], p["row"], p["name"], p["terrain"]),
-            )
+        conn.executemany(
+            "INSERT INTO provinces(col,row,name,terrain,elevation,moisture) VALUES(?,?,?,?,?,?)",
+            [(p["col"], p["row"], p["name"], p["terrain"], p["elevation"], p["moisture"])
+             for p in mapgen.generate(cfg.seed, cfg.world)],
+        )
         set_meta(conn, "day", 1)
         set_meta(conn, "seed", cfg.seed)
+        set_meta(conn, "world", cfg.world)
+        set_meta(conn, "climate", 0)
         set_meta(conn, "initialized", "1")
+        text = ("🌍 Над океаном показались знакомые материки. Земля свободна, заселяйтесь и основывайте страны."
+                if cfg.world == "earth" else
+                "🌍 Из океана поднялся новый мир. Земля свободна, заселяйтесь и основывайте страны.")
         conn.execute(
             "INSERT INTO news(day,created_at,kind,text) VALUES(1,?,?,?)",
-            (time.time(), "system",
-             "🌍 Из океана поднялся новый мир. Земля свободна, заселяйтесь и основывайте страны."),
+            (time.time(), "system", text),
         )
     return True

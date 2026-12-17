@@ -7,8 +7,9 @@ import tempfile
 import time
 import unittest
 import urllib.parse
+from unittest import mock
 
-from junta import auth, bot, game, mapgen, telegram
+from junta import auth, bot, game, mapgen, resources, telegram
 from junta.config import Config
 from junta.db import connect, current_day, init, tx
 
@@ -418,6 +419,127 @@ class TickTest(Base):
         self.assertIsNone(game.public_state(self.conn, self.cfg)["me"])
 
 
+class ResourceTest(Base):
+    def setc(self, cid, **kw):
+        with tx(self.conn):
+            self.conn.execute(f"UPDATE countries SET {', '.join(k + '=?' for k in kw)} WHERE id=?", (*kw.values(), cid))
+
+    def test_deposits_and_yields(self):
+        cells = mapgen.generate(1)
+        ore = [p for p in cells if p["deposit"] == "iron"]
+        self.assertTrue(ore)
+        share = {t: sum(p["deposit"] == "iron" for p in cells if p["terrain"] == t) /
+                 max(1, sum(p["terrain"] == t for p in cells)) for t in ("mountains", "plain")}
+        self.assertGreater(share["mountains"], share["plain"])
+        # руда не сдвинула рельеф: без неё карта та же, что и раньше
+        self.assertEqual([p["terrain"] for p in cells], [p["terrain"] for p in mapgen.generate(1)])
+        plain = {"terrain": "plain"}
+        self.assertEqual(resources.cell_yield(plain), {"gold": 4, "food": 3, "wood": 0, "iron": 0})
+        self.assertEqual(resources.cell_yield(plain, coastal=True)["food"], 3 + resources.FISH)
+        self.assertEqual(resources.cell_yield({"terrain": "mountains"}, ore=True)["iron"], 2 + resources.ORE_IRON)
+        self.assertEqual(resources.cell_yield({"terrain": "ice"}, coastal=True, ore=True)["iron"], 0)
+
+    @mock.patch.object(game, "FUNNY_EVENTS", [("В стране {c} ничего не случилось.", {})])
+    def test_farming_feeds_and_hunger_hurts(self):
+        a = self.user()
+        cid = self.found(a, "Репа")
+        game.checkin(self.conn, self.fresh(a), "farm")
+        self.setc(cid, food=0, military=0)
+        game.tick(self.conn, self.cfg, random.Random(1), force=True)
+        c = game.country(self.conn, cid)
+        self.assertGreater(c["food"], 0)
+        self.assertEqual(c["hungry_days"], 0)
+        # огромная армия на пустых амбарах: голод
+        self.setc(cid, food=0, soldiers=2000, gold=5000, happiness=60)
+        with tx(self.conn):
+            self.conn.execute("UPDATE provinces SET terrain='desert' WHERE owner_id=?", (cid,))
+        day, items = game.tick(self.conn, self.cfg, random.Random(1), force=True)
+        c = game.country(self.conn, cid)
+        self.assertEqual(c["food"], 0)
+        self.assertEqual(c["hungry_days"], 1)
+        self.assertLess(c["soldiers"], 2000 * 0.9)
+        self.assertLess(c["happiness"], 60)
+        self.assertTrue(any("Голод" in t for t in items))
+
+    def test_stocks_are_capped(self):
+        a = self.user()
+        cid = self.found(a, "Склад")
+        self.setc(cid, food=10_000, wood=10_000)
+        game.tick(self.conn, self.cfg, random.Random(1), force=True)
+        c = game.country(self.conn, cid)
+        caps = resources.caps(game.provinces_of(self.conn, cid))
+        self.assertLessEqual(c["food"], caps["food"])
+        self.assertEqual(c["wood"], 10_000)  # дерево сверх склада не отнимаем, просто не копим
+
+    def test_settle_spends_wood_or_extra_gold(self):
+        a = self.user()
+        cid = self.found(a, "Лесная")
+        cells = game._cells(self.conn)
+        k = next(k for k, p in cells.items() if p["owner_id"] is None and p["terrain"] in mapgen.SETTLEABLE
+                 and any(cells.get(n) is not None and cells[n]["owner_id"] == cid for n in mapgen.neighbors(*k)))
+        n = game.provinces_of(self.conn, cid)
+        need = resources.settle_wood(n)
+        self.setc(cid, gold=1000, wood=0)
+        game.settle(self.conn, self.cfg, self.fresh(a), *k)
+        c = game.country(self.conn, cid)
+        self.assertEqual(c["gold"], 1000 - game.settle_cost(n) - need * resources.WOOD_PRICE)
+        self.assertEqual(game.settle_price(n + 1, 100), (game.settle_cost(n + 1), resources.settle_wood(n + 1)))
+
+    def test_market(self):
+        a, b = self.user("Аня"), self.user("Боря")
+        cid = self.found(a, "Базар")
+        self.setc(cid, gold=100, iron=0)
+        game.market(self.conn, self.fresh(a), "iron", 5, "buy")
+        c = game.country(self.conn, cid)
+        self.assertEqual((c["gold"], c["iron"]), (100 - 5 * resources.MARKET["iron"][0], 5))
+        game.market(self.conn, self.fresh(a), "iron", 5, "sell")
+        self.assertEqual(game.country(self.conn, cid)["gold"], 100 - 50 + 20)
+        for bad in (("iron", 1, "sell"), ("gold", 1, "buy"), ("food", 0, "buy"), ("food", 10_000, "buy"),
+                    ("food", 1, "steal"), ("iron", 9, "buy")):
+            with self.assertRaises(game.GameError, msg=bad):
+                game.market(self.conn, self.fresh(a), *bad)
+        game.join_country(self.conn, self.fresh(b), cid)
+        with self.assertRaises(game.GameError):
+            game.market(self.conn, self.fresh(b), "food", 1, "buy")
+
+    def test_iron_wins_wars(self):
+        a, b, ca, cb = WarTest.neighbours(self)
+        self.assertGreater(resources.armed_share(100, 10), resources.armed_share(100, 0))
+        self.setc(ca, soldiers=100, iron=10, happiness=50)
+        self.setc(cb, soldiers=100, iron=0, happiness=50)
+        armed = game._power(self.conn, ca, {}, False)
+        unarmed = game._power(self.conn, cb, {}, False)
+        self.assertAlmostEqual(armed / unarmed, 1.3 / 0.7)
+        game.declare_war(self.conn, self.fresh(a), cb)
+        day, items = game.tick(self.conn, self.cfg, random.Random(2), force=True)
+        self.assertLess(game.country(self.conn, ca)["iron"], 10 + 5)
+        self.assertTrue(any("вилами" in t for t in items))
+
+    def test_events_change_resources(self):
+        a = self.user()
+        cid = self.found(a, "Сказка")
+        out = []
+        for seed in range(40):
+            game._events(self.conn, random.Random(seed), out)
+        c = game.country(self.conn, cid)
+        self.assertTrue(out)
+        for k in ("gold", "food", "wood", "iron", "soldiers"):
+            self.assertGreaterEqual(c[k], 0)
+        self.assertLessEqual(c["happiness"], 100)
+
+    def test_old_database_gets_resources(self):
+        # база 0.3: без столбцов ресурсов и без руды
+        with tx(self.conn):
+            self.conn.execute("DELETE FROM meta WHERE key='deposits'")
+            self.conn.execute("UPDATE provinces SET deposit=''")
+        self.conn.execute("ALTER TABLE countries DROP COLUMN iron")
+        init(self.conn, self.cfg)
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(countries)")}
+        self.assertIn("iron", cols)
+        n = self.conn.execute("SELECT COUNT(*) FROM provinces WHERE deposit='iron'").fetchone()[0]
+        self.assertGreater(n, 0)
+
+
 class FakeBot:
     def __init__(self):
         self.sent = []
@@ -450,7 +572,8 @@ class BotTest(Base):
         self.assertIn("записал", fb.sent[-1][1])
         w.handle(self.conn, self.msg("/me"))
         self.assertIn("Бот-страна", fb.sent[-1][1])
-        w.handle(self.conn, self.msg("/work"))
+        self.assertIn("🌾", fb.sent[-1][1])
+        w.handle(self.conn, self.msg("/farm"))
         self.assertIn("⚠️", fb.sent[-1][1])
 
     def test_group_messages_ignored_and_callbacks(self):
@@ -476,7 +599,7 @@ class BotTest(Base):
         n = bot.broadcast(self.conn, self.cfg, fb, day, items, pause=0)
         self.assertEqual(n, 2)
         self.assertEqual(fb.sent[0][0], "@news")
-        self.assertIn("Вестник мира", fb.sent[0][1])
+        self.assertIn("ХРОНИКА УПАДКА", fb.sent[0][1])
         self.assertEqual(fb.sent[1][0], 500)
         self.assertIn("Вестия", fb.sent[1][1])
 

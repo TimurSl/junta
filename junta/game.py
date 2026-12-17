@@ -4,20 +4,20 @@ import random
 import re
 import time
 
-from . import auth, mapgen, terraform
+import math
+
+from . import auth, mapgen, resources, terraform
 from .db import current_day, get_meta, set_meta, tx
 
 DUTIES = {
     "work": "🛠 Работать",
+    "farm": "🌾 Пахать",
     "army": "🪖 Служить",
     "propaganda": "📣 Агитировать",
 }
 TAX_OPTIONS = (10, 25, 50)
 MILITARY_OPTIONS = (0, 25, 50, 75)
-TERRAIN_INCOME = {
-    "plain": 4, "forest": 3, "savanna": 3, "jungle": 2, "taiga": 2, "hills": 2,
-    "swamp": 1, "tundra": 1, "desert": 1, "mountains": 1, "ice": 0, "ocean": 0,
-}
+TERRAIN_INCOME = {k: v[0] for k, v in resources.YIELD.items()}
 # шанс, что наступление застрянет на этой местности
 TERRAIN_DEFENCE = {"hills": 0.3, "mountains": 0.5, "jungle": 0.2, "swamp": 0.2}
 SOLDIER_PRICE = 5
@@ -401,6 +401,44 @@ def settle_cost(nprov):
     return 20 + 6 * nprov
 
 
+def settle_price(nprov, wood_in_stock):
+    """(золото, дерево) за новую клетку. Недостающее дерево докупается за золото."""
+    need = resources.settle_wood(nprov)
+    wood = min(need, max(0, wood_in_stock))
+    return settle_cost(nprov) + (need - wood) * resources.WOOD_PRICE, wood
+
+
+def market(conn, user, item, qty, side):
+    """Купить или продать еду, дерево или железо на мировом рынке по твёрдой цене."""
+    if item not in resources.MARKET:
+        raise GameError("Такого на рынке не бывает")
+    if side not in ("buy", "sell"):
+        raise GameError("Можно только купить или продать")
+    try:
+        qty = int(qty)
+    except (TypeError, ValueError):
+        raise GameError("Сколько штук?") from None
+    if not 1 <= qty <= resources.MARKET_MAX:
+        raise GameError(f"За раз от 1 до {resources.MARKET_MAX} штук")
+    buy, sell = resources.MARKET[item]
+    with tx(conn):
+        c = _require_ruler(conn, user)
+        if side == "buy":
+            price = buy * qty
+            if c["gold"] < price:
+                raise GameError(f"Нужно {price} золота, а в казне {c['gold']}")
+            cap = resources.caps(provinces_of(conn, c["id"]))[item]
+            if c[item] + qty > cap:
+                raise GameError(f"Склады не вместят: влезет ещё {max(0, cap - c[item])}")
+            conn.execute(f"UPDATE countries SET gold=gold-?, {item}={item}+? WHERE id=?", (price, qty, c["id"]))
+            return {"gold": -price, item: qty}
+        if c[item] < qty:
+            raise GameError(f"На складе только {c[item]}")
+        price = sell * qty
+        conn.execute(f"UPDATE countries SET gold=gold+?, {item}={item}-? WHERE id=?", (price, qty, c["id"]))
+        return {"gold": price, item: -qty}
+
+
 def settle(conn, cfg, user, col, row):
     """Освоить свободную клетку рядом со своей страной."""
     with tx(conn):
@@ -420,12 +458,15 @@ def settle(conn, cfg, user, col, row):
         if not any(cells.get(n) is not None and cells[n]["owner_id"] == c["id"]
                    for n in mapgen.neighbors(col, row)):
             raise GameError("Осваивать можно только землю рядом со своей страной")
-        cost = settle_cost(provinces_of(conn, c["id"]))
+        n = provinces_of(conn, c["id"])
+        cost, wood = settle_price(n, c["wood"])
         if c["gold"] < cost:
-            raise GameError(f"Нужно {cost} золота, а в казне {c['gold']}")
+            short = resources.settle_wood(n) - wood
+            extra = f" (из них {short * resources.WOOD_PRICE} за {short} недостающего дерева)" if short else ""
+            raise GameError(f"Нужно {cost} золота{extra}, а в казне {c['gold']}")
         conn.execute("UPDATE provinces SET owner_id=? WHERE id=?", (c["id"], p["id"]))
-        conn.execute("UPDATE countries SET gold=gold-?, settle_day=?, settled_today=? WHERE id=?",
-                     (cost, day, done + 1, c["id"]))
+        conn.execute("UPDATE countries SET gold=gold-?, wood=wood-?, settle_day=?, settled_today=? WHERE id=?",
+                     (cost, wood, day, done + 1, c["id"]))
         news(conn, day, f"settle:{c['id']}", f"🌱 {cname(conn, c['id'])} осваивает {p['name']} "
                                   f"({mapgen.TERRAIN[p['terrain']]}).")
 
@@ -537,17 +578,32 @@ def break_alliance(conn, user, target):
 
 # ---------------------------------------------------------------- ход
 
+# мрачно-смешные события: текст и что они меняют, (от, до) со знаком
 FUNNY_EVENTS = [
-    ("В стране {c} голуби объявили забастовку. Почта встала, казна теряет {g} золота.", -1, 0, 0),
-    ("В стране {c} нашли клад под подъездом: +{g} золота в казну.", 1, 0, 0),
-    ("Учёные страны {c} доказали, что налоги вкусные. Счастье +5.", 0, 5, 0),
-    ("В стране {c} отключили вайфай на 15 минут. Счастье −7.", 0, -7, 0),
-    ("Армия страны {c} заблудилась в трёх соснах и вернулась с грибами. +{g} золота.", 1, 0, 0),
-    ("В стране {c} прошёл фестиваль пельменей. Счастье +6.", 0, 6, 0),
-    ("Министр финансов страны {c} перепутал ноль и букву О. Казна −{g}.", -1, 0, 0),
-    ("В стране {c} кот сел на кнопку тревоги. Все побежали в армию: +10 солдат.", 0, 0, 10),
-    ("Жители страны {c} неделю спорили, как правильно: шаурма или шаверма. Счастье −4.", 0, -4, 0),
-    ("В стране {c} изобрели вечный двигатель из хомяка. +{g} золота, пока хомяк не устал.", 1, 0, 0),
+    ("🐀 В стране {c} крысы прогрызли амбар и съели {food} еды. Крысы передают спасибо.", {"food": (-30, -15)}),
+    ("⚰️ В стране {c} в подвале нашли сундук прошлого диктатора: +{gold} золота и вставная челюсть.",
+     {"gold": (20, 45)}),
+    ("🐦‍⬛ Над страной {c} третий день кружат вороны. Все делают вид, что так задумано. Счастье −{happiness}.",
+     {"happiness": (-8, -4)}),
+    ("🌧 В стране {c} прошёл чёрный дождь. Урожай пропал: −{food} еды. Зато лужи красивые.", {"food": (-25, -10)}),
+    ("🪓 Лесорубы страны {c} перевыполнили план и заодно вырубили парк: +{wood} дерева, счастье −{happiness}.",
+     {"wood": (10, 25), "happiness": (-3, -3)}),
+    ("🌫 В стране {c} такой туман, что {soldiers} солдат ушли за хлебом и не вернулись.", {"soldiers": (-10, -3)}),
+    ("🐹 Инженеры страны {c} запустили вечный двигатель из хомяка. +{gold} золота, пока хомяк не понял.",
+     {"gold": (10, 30)}),
+    ("🌾 В стране {c} уродилась репа размером с налогового инспектора: +{food} еды.", {"food": (15, 35)}),
+    ("⛏ Шахтёры страны {c} докопались до чего-то древнего и решили не будить. Зато +{iron} железа.",
+     {"iron": (4, 10)}),
+    ("🔥 Министр финансов страны {c} сжёг отчёты, чтобы согреться. Казна −{gold}.", {"gold": (-30, -10)}),
+    ("🍲 В стране {c} прошёл фестиваль похлёбки из того, что было. Счастье +{happiness}, еды −{food}.",
+     {"happiness": (5, 8), "food": (-10, -5)}),
+    ("🐈‍⬛ В стране {c} чёрный кот сел на кнопку тревоги. Все побежали в армию: +{soldiers} солдат.",
+     {"soldiers": (8, 12)}),
+    ("🕯 В стране {c} сгорел склад досок. Пожарные грелись и не спешили. −{wood} дерева.", {"wood": (-20, -8)}),
+    ("🧲 Кузнецы страны {c} перековали все ограды на мечи. +{iron} железа, соседские козы на свободе.",
+     {"iron": (3, 8)}),
+    ("💀 Придворный астролог страны {c} предсказал конец света на четверг. Счастье −{happiness}, "
+     "а пятницу всё равно никто не планировал.", {"happiness": (-6, -3)}),
 ]
 
 
@@ -559,43 +615,92 @@ def _counts(conn, day):
     return res
 
 
-def _land_income(conn, cid):
-    return sum(TERRAIN_INCOME.get(r["terrain"], 2)
-               for r in conn.execute("SELECT terrain FROM provinces WHERE owner_id=?", (cid,)))
+ZERO = {"gold": 0, "food": 0, "wood": 0, "iron": 0}
+
+
+def _land_stats(cells):
+    """Доход с земли и число клеток у каждой страны."""
+    prod = resources.production(cells)
+    ncells = {}
+    for p in cells.values():
+        if p["owner_id"] is not None:
+            ncells[p["owner_id"]] = ncells.get(p["owner_id"], 0) + 1
+    return prod, ncells
+
+
+def balance(c, people, y, ncells, cnt=None):
+    """Чего ждать от следующего хода: доход с земли, еда на прокорм и ёмкость складов."""
+    cnt = cnt or {}
+    food_in = y["food"] + cnt.get("farm", 0) * resources.FARM_FOOD
+    need = resources.food_need(people, c["soldiers"])
+    return {"income": dict(y, food=food_in), "food_need": need, "food_net": food_in - need,
+            "caps": resources.caps(ncells), "armed": round(resources.armed_share(c["soldiers"], c["iron"]) * 100)}
 
 
 def _economy(conn, day, counts, rng, out):
+    prod, ncells = _land_stats(_cells(conn))
     for c in conn.execute("SELECT * FROM countries WHERE alive=1").fetchall():
-        cnt = counts.get(c["id"], {})
+        cid = c["id"]
+        cnt = counts.get(cid, {})
         workers, army, prop = cnt.get("work", 0), cnt.get("army", 0), cnt.get("propaganda", 0)
-        gold = c["gold"] + _land_income(conn, c["id"]) + round(workers * 40 * c["tax"] / 100)
+        y = prod.get(cid, ZERO)
+        b = balance(c, citizens(conn, cid), y, ncells.get(cid, 0), cnt)
+        food = c["food"] + b["food_net"]
+        hungry = food < 0
+        work_gold = round(workers * 40 * c["tax"] / 100)
+        if hungry:
+            work_gold //= 2  # на голодный желудок много не наработаешь
+        gold = c["gold"] + y["gold"] + work_gold
         happy = c["happiness"] + {10: 4, 25: 0, 50: -6}.get(c["tax"], 0) + min(prop * 2, 10)
         nwars = conn.execute("SELECT COUNT(*) FROM wars WHERE attacker=? OR defender=?",
-                             (c["id"], c["id"])).fetchone()[0]
+                             (cid, cid)).fetchone()[0]
         happy -= 3 * nwars
         soldiers = c["soldiers"] + army * 2
-        recruits = (gold * c["military"] // 100) // SOLDIER_PRICE
-        gold -= recruits * SOLDIER_PRICE
-        soldiers += recruits
+        if not hungry:  # за пустую миску в армию никто не идёт
+            recruits = (gold * c["military"] // 100) // SOLDIER_PRICE
+            gold -= recruits * SOLDIER_PRICE
+            soldiers += recruits
         gold -= soldiers // 10
         if gold < 0:
             deserters = max(1, soldiers // 10)
             soldiers -= deserters
             gold = 0
-            out.append(f"💸 В стране {cname(conn, c['id'])} кончились деньги, "
+            out.append(f"💸 В стране {cname(conn, cid)} кончились деньги, "
                        f"{deserters} солдат ушли торговать шаурмой.")
+        hungry_days = 0
+        if hungry:
+            hungry_days = c["hungry_days"] + 1
+            fled = math.ceil(soldiers * 0.15) if soldiers else 0
+            soldiers -= fled
+            happy -= 8 + 4 * min(hungry_days - 1, 3)
+            food = 0
+            when = "Амбары пусты" if hungry_days == 1 else f"Голод уже {hungry_days} {_plural(hungry_days, 'день', 'дня', 'дней')}"
+            out.append(f"☠️ Голод в стране {cname(conn, cid)}. {when}, "
+                       f"{fled} {_plural(fled, 'солдат ушёл', 'солдата ушли', 'солдат ушли')} искать еду, "
+                       f"народ доедает ремни.")
+        caps = b["caps"]
+        if food > caps["food"]:
+            if food - caps["food"] >= 15 and rng.random() < 0.3:
+                out.append(f"🐀 В стране {cname(conn, cid)} амбары переполнены, излишки доели крысы.")
+            food = caps["food"]
+        wood = min(c["wood"] + y["wood"], max(caps["wood"], c["wood"]))
+        iron = min(c["iron"] + y["iron"], max(caps["iron"], c["iron"]))
         happy = max(0, min(100, happy))
         if happy < 20 and rng.random() < 0.5:
             lost = gold // 5
             gold -= lost
-            out.append(f"🔥 В стране {cname(conn, c['id'])} бунт: народ растащил {lost} золота из казны.")
-        conn.execute("UPDATE countries SET gold=?, soldiers=?, happiness=? WHERE id=?",
-                     (gold, max(0, soldiers), happy, c["id"]))
+            out.append(f"🔥 В стране {cname(conn, cid)} бунт: народ растащил {lost} золота из казны.")
+        conn.execute("UPDATE countries SET gold=?, soldiers=?, happiness=?, food=?, wood=?, iron=?, "
+                     "hungry_days=? WHERE id=?",
+                     (gold, max(0, soldiers), happy, food, wood, iron, hungry_days, cid))
 
 
 def _power(conn, cid, counts, defending):
+    """Сила армии. Железо вооружает солдат: множитель от 0,7 (все с вилами) до 1,3 (все с мечами)."""
     c = country(conn, cid)
-    p = c["soldiers"] * (0.5 + c["happiness"] / 100) + 3 * counts.get(cid, {}).get("army", 0)
+    armed = resources.armed_share(c["soldiers"], c["iron"])
+    p = c["soldiers"] * (0.5 + c["happiness"] / 100) * (0.7 + 0.6 * armed)
+    p += 3 * counts.get(cid, {}).get("army", 0)
     if defending:
         p *= 1.1
         for a in allies_of(conn, cid):
@@ -610,6 +715,13 @@ def _wars(conn, day, counts, rng, out):
             continue
         pa = _power(conn, a, counts, False) * rng.uniform(0.75, 1.25)
         pd = _power(conn, d, counts, True) * rng.uniform(0.75, 1.25)
+        unarmed = []
+        for cid in (a, d):
+            c = country(conn, cid)
+            if c["soldiers"] and not c["iron"]:
+                unarmed.append(cid)
+            conn.execute("UPDATE countries SET iron=iron-? WHERE id=?",
+                         (resources.iron_spent(c["soldiers"], c["iron"]), cid))
         win, lose = (a, d) if pa > pd else (d, a)
         pw, pl = max(pa, pd), min(pa, pd)
         for cid, frac in ((win, 0.10), (lose, 0.25)):
@@ -634,6 +746,8 @@ def _wars(conn, day, counts, rng, out):
                                     (lose,)).fetchone()
                 if left:
                     conn.execute("UPDATE provinces SET capital=1 WHERE id=?", (left["id"],))
+        for cid in unarmed:
+            out.append(f"🍴 Армия страны {cname(conn, cid)} идёт в бой с вилами и черенками: железа нет.")
         if taken:
             out.append(f"🗡 {cname(conn, win)} побеждает {cname(conn, lose)} и забирает {', '.join(taken)}.")
         else:
@@ -758,13 +872,19 @@ def _events(conn, rng, out):
         return
     for _ in range(rng.choice((1, 1, 2))):
         cid = rng.choice(alive)
-        text, gsign, hdelta, sdelta = rng.choice(FUNNY_EVENTS)
-        g = rng.randint(10, 40)
+        text, effects = rng.choice(FUNNY_EVENTS)
         c = country(conn, cid)
-        conn.execute("UPDATE countries SET gold=?, happiness=?, soldiers=? WHERE id=?",
-                     (max(0, c["gold"] + gsign * g), max(0, min(100, c["happiness"] + hdelta)),
-                      c["soldiers"] + sdelta, cid))
-        out.append("🎲 " + text.format(c=cname(conn, cid), g=g))
+        amounts, sets, args = {}, [], []
+        for key, (lo, hi) in effects.items():
+            delta = rng.randint(lo, hi)
+            amounts[key] = abs(delta)
+            top = 100 if key == "happiness" else None
+            value = max(0, c[key] + delta)
+            sets.append(f"{key}=?")
+            args.append(min(top, value) if top else value)
+        if sets:
+            conn.execute(f"UPDATE countries SET {', '.join(sets)} WHERE id=?", (*args, cid))
+        out.append(text.format(c=cname(conn, cid), **amounts))
 
 
 def tick(conn, cfg, rng=None, force=False):
@@ -820,24 +940,31 @@ def news_for_day(conn, day):
 
 # ---------------------------------------------------------------- состояние для сайта и бота
 
-def country_info(conn, c, neighbours=None):
-    if neighbours is None:
-        neighbours = neighbours_of(conn, c["id"])
+def country_info(conn, c, neighbours=None, land=None):
+    if neighbours is None or land is None:
+        cells = _cells(conn)
+        neighbours = neighbour_map(cells).get(c["id"], set()) if neighbours is None else neighbours
+        land = land or _land_stats(cells)
+    prod, ncells = land
+    people = citizens(conn, c["id"])
     return {
         "id": c["id"], "name": c["name"], "emoji": c["emoji"], "color": c["color"],
         "gold": c["gold"], "soldiers": c["soldiers"], "happiness": c["happiness"],
+        "food": c["food"], "wood": c["wood"], "iron": c["iron"], "hungry_days": c["hungry_days"],
+        "balance": balance(c, people, prod.get(c["id"], ZERO), ncells.get(c["id"], 0)),
         "tax": c["tax"], "military": c["military"], "motto": c["motto"],
         "open_borders": bool(c["open_borders"]), "founded_day": c["founded_day"],
         "ruler": ruler_name(conn, c), "ruler_id": c["ruler_id"],
-        "citizens": citizens(conn, c["id"]), "provinces": provinces_of(conn, c["id"]),
+        "citizens": people, "provinces": ncells.get(c["id"], 0),
         "neighbours": sorted(neighbours), "allies": allies_of(conn, c["id"]),
     }
 
 
 def public_state(conn, cfg, user=None):
     day = current_day(conn)
-    nmap = neighbour_map(_cells(conn))
-    countries = [country_info(conn, c, nmap.get(c["id"], set())) for c in
+    cells = _cells(conn)
+    nmap, land = neighbour_map(cells), _land_stats(cells)
+    countries = [country_info(conn, c, nmap.get(c["id"], set()), land) for c in
                  conn.execute("SELECT * FROM countries WHERE alive=1 ORDER BY id").fetchall()]
     wars = [dict(attacker=w["attacker"], defender=w["defender"], since=w["started_day"])
             for w in conn.execute("SELECT * FROM wars")]
@@ -850,6 +977,10 @@ def public_state(conn, cfg, user=None):
         "duties": DUTIES, "tax_options": TAX_OPTIONS, "military_options": MILITARY_OPTIONS,
         "emojis": mapgen.EMOJIS, "terrain": mapgen.TERRAIN, "terrain_codes": mapgen.CODE,
         "income": TERRAIN_INCOME, "settleable": sorted(mapgen.SETTLEABLE), "term_days": cfg.term_days,
+        "yields": {k: dict(zip(("gold", "food", "wood", "iron"), v)) for k, v in resources.YIELD.items()},
+        "fish": resources.FISH, "ore_iron": resources.ORE_IRON, "farm_food": resources.FARM_FOOD,
+        "market": {k: {"buy": b, "sell": s} for k, (b, s) in resources.MARKET.items()},
+        "market_max": resources.MARKET_MAX, "res_names": resources.NAMES, "res_icons": resources.ICONS,
         "settle_distance": cfg.settle_distance,
         "bot": cfg.telegram_bot_username, "dev_login": cfg.dev_login, "me": None,
     }
@@ -860,9 +991,9 @@ def public_state(conn, cfg, user=None):
 
 def map_state(conn):
     """Вся карта в сжатом виде: строка местности, хозяева, столицы и имена суши."""
-    rows = conn.execute("SELECT col,row,name,terrain,elevation,owner_id,capital FROM provinces "
+    rows = conn.execute("SELECT col,row,name,terrain,elevation,owner_id,capital,deposit FROM provinces "
                         "ORDER BY row, col").fetchall()
-    terrain, owners, names, capitals = [], [], [], []
+    terrain, owners, names, capitals, ore = [], [], [], [], []
     for i, p in enumerate(rows):
         code = mapgen.CODE[p["terrain"]]
         if code == "o" and p["elevation"] > -0.15:
@@ -872,8 +1003,10 @@ def map_state(conn):
         names.append(p["name"])
         if p["capital"]:
             capitals.append(i)
+        if p["deposit"] == "iron" and p["terrain"] != "ocean":
+            ore.append(i)
     return {"w": mapgen.WIDTH, "h": mapgen.HEIGHT, "t": "".join(terrain), "o": owners,
-            "n": names, "cap": capitals}
+            "n": names, "cap": capitals, "ore": ore}
 
 
 def _me(conn, cfg, user, day):
@@ -905,7 +1038,8 @@ def _me(conn, cfg, user, day):
         "petition": {"signatures": sigs, "signed": signed},
         "proposals": [dict(kind=p["kind"], from_id=p["from_id"])
                       for p in conn.execute("SELECT * FROM proposals WHERE to_id=?", (cid,))],
-        "settle_cost": settle_cost(provinces_of(conn, cid)),
+        "settle_cost": settle_price(provinces_of(conn, cid), c["wood"])[0],
+        "settle_wood": resources.settle_wood(provinces_of(conn, cid)),
         "settle_left": cfg.settle_per_day - (c["settled_today"] if c["settle_day"] == day else 0),
     })
     return me
@@ -927,13 +1061,18 @@ def country_summary(conn, cfg, user):
         f"👑 Правитель: {_esc(info['ruler'])}" + (" (это ты)" if c["ruler_id"] == user["id"] else ""),
         f"👥 {info['citizens']} граждан · 🗺 {info['provinces']} провинций",
         f"💰 {c['gold']} · 🪖 {c['soldiers']} · 🙂 {c['happiness']}% · налог {c['tax']}%",
+        f"🌾 {c['food']} ({info['balance']['food_net']:+d} за ход) · 🪵 {c['wood']} · ⛏ {c['iron']} · "
+        f"вооружено {info['balance']['armed']}%",
     ]
+    if c["hungry_days"]:
+        lines.append(f"☠️ Голод: {c['hungry_days']} {_plural(c['hungry_days'], 'день', 'дня', 'дней')}. "
+                     "Нужны пахари или еда с рынка")
     wars = [w for w in conn.execute("SELECT * FROM wars WHERE attacker=? OR defender=?", (c["id"], c["id"]))]
     for w in wars:
         other = w["defender"] if w["attacker"] == c["id"] else w["attacker"]
         lines.append(f"⚔️ Война с {_esc(cname(conn, other))}")
     lines.append(f"🗳 Выборы на ходу дня {el['closes_day']}, кандидатов: {len(cands)}")
-    lines.append("✅ Сегодня ты уже на смене" if ci else "⏰ Ты ещё не отметился: /work, /army или /agitate")
+    lines.append("✅ Сегодня ты уже на смене" if ci else "⏰ Ты ещё не отметился: /work, /farm, /army или /agitate")
     return "\n".join(lines)
 
 

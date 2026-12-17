@@ -17,6 +17,10 @@ CREATE TABLE IF NOT EXISTS countries (
     gold INTEGER NOT NULL DEFAULT 60,
     soldiers INTEGER NOT NULL DEFAULT 10,
     happiness INTEGER NOT NULL DEFAULT 60,
+    food INTEGER NOT NULL DEFAULT 30,
+    wood INTEGER NOT NULL DEFAULT 20,
+    iron INTEGER NOT NULL DEFAULT 5,
+    hungry_days INTEGER NOT NULL DEFAULT 0,
     tax INTEGER NOT NULL DEFAULT 25,
     military INTEGER NOT NULL DEFAULT 25,
     open_borders INTEGER NOT NULL DEFAULT 1,
@@ -37,6 +41,7 @@ CREATE TABLE IF NOT EXISTS provinces (
     terrain TEXT NOT NULL,
     elevation REAL NOT NULL DEFAULT 0,
     moisture REAL NOT NULL DEFAULT 0.5,
+    deposit TEXT NOT NULL DEFAULT '',
     owner_id INTEGER REFERENCES countries(id),
     capital INTEGER NOT NULL DEFAULT 0,
     UNIQUE (col, row)
@@ -195,27 +200,56 @@ def current_day(conn):
     return int(get_meta(conn, "day", "1"))
 
 
+# столбцы, которые появились после 0.3: (таблица, столбец, определение)
+MIGRATIONS = [
+    ("countries", "food", "INTEGER NOT NULL DEFAULT 30"),
+    ("countries", "wood", "INTEGER NOT NULL DEFAULT 20"),
+    ("countries", "iron", "INTEGER NOT NULL DEFAULT 5"),
+    ("countries", "hungry_days", "INTEGER NOT NULL DEFAULT 0"),
+    ("provinces", "deposit", "TEXT NOT NULL DEFAULT ''"),
+]
+
+
+def _migrate(conn):
+    for table, col, decl in MIGRATIONS:
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if col not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+    if get_meta(conn, "initialized") == "1" and get_meta(conn, "deposits") is None:
+        # старый мир без руды: раскладываем её по той же формуле, что и генератор
+        cells = [dict(r) for r in conn.execute("SELECT id, col, row, terrain FROM provinces")]
+        import random
+        rng = random.Random(f"{get_meta(conn, 'seed', '0')}:deposits")
+        with tx(conn):
+            for c in cells:
+                if mapgen.roll_deposit(rng, c["terrain"]):
+                    conn.execute("UPDATE provinces SET deposit='iron' WHERE id=?", (c["id"],))
+            set_meta(conn, "deposits", 1)
+
+
 def init(conn, cfg):
     """Создаёт схему и мир, если его ещё нет. Повторный вызов безопасен."""
     conn.executescript(SCHEMA)
+    _migrate(conn)
     if get_meta(conn, "initialized") == "1":
         if get_meta(conn, "world") is None:
             raise RuntimeError("База от старой версии с маленькой картой. Удали её, мир создастся заново")
         return False
     with tx(conn):
         conn.executemany(
-            "INSERT INTO provinces(col,row,name,terrain,elevation,moisture) VALUES(?,?,?,?,?,?)",
-            [(p["col"], p["row"], p["name"], p["terrain"], p["elevation"], p["moisture"])
+            "INSERT INTO provinces(col,row,name,terrain,elevation,moisture,deposit) VALUES(?,?,?,?,?,?,?)",
+            [(p["col"], p["row"], p["name"], p["terrain"], p["elevation"], p["moisture"], p["deposit"])
              for p in mapgen.generate(cfg.seed, cfg.world)],
         )
+        set_meta(conn, "deposits", 1)
         set_meta(conn, "day", 1)
         set_meta(conn, "seed", cfg.seed)
         set_meta(conn, "world", cfg.world)
         set_meta(conn, "climate", 0)
         set_meta(conn, "initialized", "1")
-        text = ("🌍 Над океаном показались знакомые материки. Земля свободна, заселяйтесь и основывайте страны."
+        text = ("🕯 Из тумана проступили знакомые материки. Земля ничья, и это ненадолго. Заселяйтесь, пока можно."
                 if cfg.world == "earth" else
-                "🌍 Из океана поднялся новый мир. Земля свободна, заселяйтесь и основывайте страны.")
+                "🕯 Из чёрной воды поднялся новый мир. Земля ничья, и это ненадолго. Заселяйтесь, пока можно.")
         conn.execute(
             "INSERT INTO news(day,created_at,kind,text) VALUES(1,?,?,?)",
             (time.time(), "system", text),

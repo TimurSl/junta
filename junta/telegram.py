@@ -111,10 +111,28 @@ def send_message(token, chat_id, text, opener=urllib.request.urlopen):
     return True
 
 
+EPIGRAPHS = [
+    "Мир всё ещё стоит. Пока.",
+    "Хорошие новости закончились ещё вчера.",
+    "Летописец просит прибавки. Ему отказали.",
+    "Над картой сгущаются тучи. Как обычно.",
+    "Всё идёт по плану. Плана никто не видел.",
+    "Хлеба мало, зрелищ много.",
+    "Сегодня в меню: похлёбка и неопределённость.",
+    "Пророки обещали конец света. Перенесли.",
+    "Вороны довольны. Остальные не очень.",
+    "История пишется. Карандашом, на всякий случай.",
+]
+
+
+def epigraph(day):
+    return EPIGRAPHS[day % len(EPIGRAPHS)]
+
+
 def format_digest(day, items, public_url=""):
-    head = f"🗞 <b>Вестник мира, день {day}</b>\n"
-    body = "\n".join("• " + html.escape(t) for t in items) or "• День прошёл тихо. Подозрительно тихо."
-    tail = f"\n\n🌍 {html.escape(public_url)}" if public_url else ""
+    head = f"🕯 <b>ХРОНИКА УПАДКА · день {day}</b>\n<i>{html.escape(epigraph(day))}</i>\n"
+    body = "\n".join("▪️ " + html.escape(t) for t in items) or "▪️ День прошёл тихо. Слишком тихо. Кто-то что-то замышляет."
+    tail = f"\n\n🗺 {html.escape(public_url)}" if public_url else ""
     text = head + "\n" + body + tail
     if len(text) > MAX_LEN:
         text = text[: MAX_LEN - 20] + "\n…"

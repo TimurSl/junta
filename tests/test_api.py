@@ -110,6 +110,13 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(call("/api/ruler/policy", {"tax": 10, "open_borders": False})[0], 200)
         status, body, _ = call("/api/ruler/settle", {"col": -5, "row": 0})
         self.assertEqual(status, 400)
+        status, body, _ = call("/api/ruler/market", {"item": "food", "qty": 5, "side": "sell"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(call("/api/ruler/market", {"item": "gold", "qty": 5, "side": "buy"})[0], 400)
+        _, state, _ = call("/api/state")
+        mine = next(c for c in state["countries"] if c["id"] == state["me"]["country"])
+        self.assertEqual(mine["food"], 25)
+        self.assertIn("food_net", mine["balance"])
         self.assertEqual(call("/api/logout", {})[0], 200)
         self.assertEqual(call("/api/checkin", {"duty": "work"})[0], 401)
 

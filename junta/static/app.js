@@ -56,10 +56,12 @@ let M = null;          // {w, h, t, o, n, cap, capSet}
 let mapEtag = null;
 let view = null;       // {x, y, s}: левый верхний угол в единицах мира и масштаб (px на радиус гекса)
 const SQ3 = Math.sqrt(3);
+// выцветшая карта из старого атласа: тёмное море, пепельная земля
 const TERRAIN_COLOR = {
-  o: "#1b2d44", c: "#25425f", i: "#e3eaee", t: "#8d9a88", g: "#3f5e49", p: "#a3ab6c", f: "#3d7445",
-  w: "#4d6a5b", d: "#d9c18c", s: "#bca95c", j: "#2c7438", h: "#8b7b5b", m: "#a49c93",
+  o: "#0a0f16", c: "#121c27", i: "#9aa3a8", t: "#4d5249", g: "#263328", p: "#5e5f3e", f: "#253a2a",
+  w: "#2f3a32", d: "#7a6a4c", s: "#6b5f3a", j: "#1d3523", h: "#4f4636", m: "#6a6560",
 };
+const RES = ["gold", "food", "wood", "iron"];
 let CODE2T = {};
 
 const key = (col, row) => `${col},${row}`;
@@ -81,8 +83,18 @@ function cellAt(col, row) {
   if (!M || row < 0 || row >= M.h) return null;
   col = mod(col, M.w);
   const i = idx(col, row), code = M.t[i];
-  return { col, row, name: M.n[i], code, terrain: CODE2T[code], owner: M.o[i] || null, capital: M.capSet.has(i) };
+  return { col, row, name: M.n[i], code, terrain: CODE2T[code], owner: M.o[i] || null, capital: M.capSet.has(i),
+    ore: M.oreSet.has(i), coastal: neighbors(col, row).some(([c, r]) => "oc".includes(M.t[idx(c, r)])) };
 }
+// что клетка даёт за ход, как на сервере
+function cellYield(p) {
+  const y = { ...(S.yields[p.terrain] || {}) };
+  if (!settleableCode(p.code)) return { gold: y.gold || 0 };
+  if (p.coastal) y.food += S.fish;
+  if (p.ore) y.iron += S.ore_iron;
+  return y;
+}
+const yieldText = (y) => RES.filter((k) => y[k]).map((k) => `+${y[k]}${S.res_icons[k]}`).join(" ");
 const settleableCode = (code) => S.settleable.includes(CODE2T[code]);
 
 let foundCache = null;
@@ -128,6 +140,7 @@ async function loadMap() {
   if (M && etag && etag === mapEtag) return false;
   const m = await r.json();
   m.capSet = new Set(m.cap);
+  m.oreSet = new Set(m.ore || []);
   M = m;
   mapEtag = etag;
   foundCache = null;
@@ -249,9 +262,20 @@ function paint() {
     for (let k = 1; k < 6; k++) p.lineTo(sx + R * CORNERS[k][0], sy + R * CORNERS[k][1]);
     p.closePath();
   }
-  ctx.globalAlpha = 0.72;
+  ctx.globalAlpha = 0.68;
   for (const [color, p] of own) { ctx.fillStyle = color; ctx.fill(p); }
   ctx.globalAlpha = 1;
+  // рудные жилы: тусклая искра, видна вблизи
+  if (s >= 9) {
+    const ore = new Path2D();
+    for (const [, , i, sx, sy] of visible) {
+      if (!M.oreSet.has(i)) continue;
+      const x = sx + s * 0.42, y = sy - s * 0.38, d = Math.max(2.5, s * 0.24);
+      ore.moveTo(x, y - d); ore.lineTo(x + d, y); ore.lineTo(x, y + d); ore.lineTo(x - d, y); ore.closePath();
+    }
+    ctx.fillStyle = "#b8c2cc"; ctx.strokeStyle = "#05070a"; ctx.lineWidth = Math.max(1, s * 0.05);
+    ctx.fill(ore); ctx.stroke(ore);
+  }
   // границы стран и линии фронта
   const myC = S.me ? S.me.country : null;
   const war = new Set(S.wars.flatMap((w) => [`${w.attacker}-${w.defender}`, `${w.defender}-${w.attacker}`]));
@@ -271,9 +295,9 @@ function paint() {
     }
   }
   ctx.lineCap = "round";
-  ctx.strokeStyle = "#0b0d12"; ctx.lineWidth = Math.max(1, s * 0.12); ctx.stroke(border);
-  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = Math.max(1.5, s * 0.2); ctx.stroke(mine);
-  ctx.strokeStyle = "#ff2d2d"; ctx.lineWidth = Math.max(2, s * 0.25); ctx.setLineDash([s * 0.3, s * 0.2]);
+  ctx.strokeStyle = "#020304"; ctx.lineWidth = Math.max(1, s * 0.12); ctx.stroke(border);
+  ctx.strokeStyle = "#e8dcc0"; ctx.lineWidth = Math.max(1.5, s * 0.2); ctx.stroke(mine);
+  ctx.strokeStyle = "#c1121f"; ctx.lineWidth = Math.max(2, s * 0.25); ctx.setLineDash([s * 0.3, s * 0.2]);
   ctx.stroke(front); ctx.setLineDash([]);
   // где можно селиться или осваивать
   const hint = hints();
@@ -286,7 +310,7 @@ function paint() {
       for (let k = 1; k < 6; k++) hp.lineTo(sx + rad * CORNERS[k][0], sy + rad * CORNERS[k][1]);
       hp.closePath();
     }
-    ctx.strokeStyle = "#f4a261"; ctx.lineWidth = Math.max(1, s * 0.14); ctx.stroke(hp);
+    ctx.strokeStyle = "#d4a24c"; ctx.lineWidth = Math.max(1, s * 0.14); ctx.stroke(hp);
   }
   // выбранная клетка
   if (cell) {
@@ -296,7 +320,7 @@ function paint() {
       ctx.moveTo(sx + s * CORNERS[0][0], sy + s * CORNERS[0][1]);
       for (let k = 1; k < 6; k++) ctx.lineTo(sx + s * CORNERS[k][0], sy + s * CORNERS[k][1]);
       ctx.closePath();
-      ctx.strokeStyle = "#fff"; ctx.lineWidth = Math.max(2, s * 0.22); ctx.stroke();
+      ctx.strokeStyle = "#f2ead8"; ctx.lineWidth = Math.max(2, s * 0.22); ctx.stroke();
     }
   }
   // столицы: герб, а издалека точка
@@ -310,7 +334,7 @@ function paint() {
       ctx.fillText(c.emoji, sx, sy + s * 0.05);
     } else {
       ctx.beginPath(); ctx.arc(sx, sy, Math.max(1.8, s * 0.5), 0, 2 * Math.PI);
-      ctx.fillStyle = "#fff"; ctx.fill();
+      ctx.fillStyle = "#e8dcc0"; ctx.fill();
     }
   }
 }
@@ -335,8 +359,8 @@ function tooltipFor(p) {
   if (!p) return "";
   const c = p.owner ? C(p.owner) : null;
   if (p.code === "o" || p.code === "c") return p.code === "c" ? "мелководье" : "море";
-  const inc = S.income[p.terrain];
-  return `${p.capital ? "★ " : ""}${p.name} · ${S.terrain[p.terrain]}${inc ? ` · +${inc}💰` : ""}` +
+  const y = yieldText(cellYield(p));
+  return `${p.capital ? "★ " : ""}${p.name} · ${S.terrain[p.terrain]}${p.ore ? " · руда" : ""}${y ? ` · ${y}` : ""}` +
     (c ? ` · ${c.emoji} ${c.name}` : " · ничья земля");
 }
 function selectCell(p) {
@@ -480,12 +504,25 @@ function loginPanel() {
 }
 
 // ---------------------------------------------------------------- panels
+function plural(n, one, few, many) {
+  const m = Math.abs(n) % 100, d = m % 10;
+  return `${n} ${m > 10 && m < 20 ? many : d === 1 ? one : d >= 2 && d <= 4 ? few : many}`;
+}
 function stat(v, label) { return h("div", { class: "stat" }, h("b", {}, v), h("span", {}, label)); }
 
 function countryStats(c) {
-  return h("div", { class: "stats" },
+  const b = c.balance, net = b.food_net;
+  return [h("div", { class: "stats" },
     stat(c.citizens, "граждан"), stat(c.provinces, "провинций"), stat(c.soldiers, "солдат"),
-    stat(c.gold, "золота"), stat(c.happiness + "%", "счастья"), stat(c.tax + "%", "налог"));
+    stat(c.gold, "золота"), stat(c.happiness + "%", "счастья"), stat(c.tax + "%", "налог")),
+  h("div", { class: "stats res" },
+    stat(`${c.food}`, `еды · ${net >= 0 ? "+" : ""}${net}/ход`), stat(c.wood, `дерева · +${b.income.wood}`),
+    stat(c.iron, `железа · +${b.income.iron}`), stat(b.armed + "%", "вооружено")),
+  c.hungry_days ? h("div", { class: "alarm" }, `☠️ Голод уже ${plural(c.hungry_days, "день", "дня", "дней")}. ` +
+    "Солдаты разбегаются, счастье падает. Нужны пахари или еда с рынка.") :
+    net < 0 ? h("div", { class: "warn" }, (c.food + net < 0 ? "Амбары почти пусты: на следующем ходу начнётся голод. " :
+      `Еды хватит примерно на ${plural(Math.floor(c.food / -net), "ход", "хода", "ходов")}. `) +
+      "Рты едят больше, чем родит земля.") : null];
 }
 
 function relTags(c) {
@@ -541,7 +578,7 @@ function panelMe() {
     h("h2", {}, `${c.emoji} ${c.name}`),
     c.motto ? h("div", { class: "muted" }, `«${c.motto}»`) : null,
     h("div", {}, `Правитель: ${c.ruler}`),
-    countryStats(c), relTags(c),
+    ...countryStats(c), relTags(c),
     h("h3", {}, "Смена на сегодня"),
   ];
   if (me.checked_in) {
@@ -550,7 +587,7 @@ function panelMe() {
     out.push(h("div", { class: "row" }, ...Object.entries(S.duties).map(([k, v]) =>
       h("button", { class: "btn", onclick: () => act("/api/checkin", { duty: k }, "Отметился!") }, v))));
     out.push(h("div", { class: "muted" },
-      "Работа приносит золото, служба даёт солдат, агитация поднимает счастье. Страна без смен за неделю разваливается."));
+      `Работа приносит золото, пахота +${S.farm_food} еды, служба даёт солдат, агитация поднимает счастье. Страна без смен за неделю разваливается.`));
   }
 
   if (me.is_ruler) out.push(...panelRuler(c));
@@ -601,7 +638,8 @@ function panelRuler(c) {
   // освоение земли
   const can = settleable();
   const target = cell && can.has(idx(cell.col, cell.row)) ? cellAt(cell.col, cell.row) : null;
-  out.push(h("div", {}, `Освоить соседнюю клетку: ${me.settle_cost} золота, осталось сегодня ${me.settle_left}.`));
+  out.push(h("div", {}, `Освоить соседнюю клетку: ${me.settle_cost} золота и ${Math.min(me.settle_wood, c.wood)} дерева` +
+    (c.wood < me.settle_wood ? ` (недостающее дерево докупается золотом)` : "") + `, осталось сегодня ${me.settle_left}.`));
   out.push(h("div", { class: "row" },
     target ? h("button", { class: "btn primary", disabled: me.settle_left <= 0 || c.gold < me.settle_cost,
       onclick: async () => { if (await act("/api/ruler/settle", { col: target.col, row: target.row }, "Земля освоена")) cell = null; } },
@@ -616,6 +654,18 @@ function panelRuler(c) {
   out.push(h("div", { class: "row" }, motto, h("button", { class: "btn primary", onclick: () => act("/api/ruler/policy", {
     tax: Number(tax.value), military: Number(mil.value), open_borders: borders.value === "1",
     motto: motto.value || null }, "Указ подписан") }, "Сохранить")));
+  // мировой рынок
+  out.push(h("h3", {}, "Чёрный рынок"));
+  const item = h("select", {}, ...Object.entries(S.market).map(([k, p]) =>
+    h("option", { value: k }, `${S.res_icons[k]} ${S.res_names[k]}: купить ${p.buy}, продать ${p.sell}`)));
+  const qty = h("input", { type: "number", min: 1, max: S.market_max, value: 10, class: "qty" });
+  const trade = (side) => act("/api/ruler/market", { item: item.value, qty: Number(qty.value), side },
+    side === "buy" ? "Сделка заключена. Не спрашивай, откуда товар" : "Продано. Покупатель в капюшоне доволен");
+  out.push(h("div", { class: "row" }, item, qty,
+    h("button", { class: "btn", onclick: () => trade("buy") }, "Купить"),
+    h("button", { class: "btn", onclick: () => trade("sell") }, "Продать")));
+  out.push(h("div", { class: "muted" }, "Цены в золоте за штуку. Скупщик честен: дорого берёт, дёшево отдаёт."));
+
   const dec = h("input", { placeholder: "указ дня, до 140 символов", maxlength: 140 });
   out.push(h("div", { class: "row" }, dec, h("button", { class: "btn",
     onclick: () => act("/api/ruler/decree", { text: dec.value }, "Указ опубликован") }, "Издать указ")));
@@ -634,7 +684,7 @@ function panelRuler(c) {
     const war = S.wars.some((w) => (w.attacker === c.id && w.defender === nid) || (w.defender === c.id && w.attacker === nid));
     const ally = c.allies.includes(nid);
     out.push(h("div", { class: "cand" },
-      h("span", {}, `${n.emoji} ${n.name} · ${n.soldiers} солд.`),
+      h("span", {}, `${n.emoji} ${n.name} · ${n.soldiers} солд. · вооружено ${n.balance.armed}%`),
       h("div", { class: "row" },
         war ? h("button", { class: "btn", onclick: () => act("/api/ruler/peace", { target: nid }, "Голубь мира вылетел") }, "Мир") :
           h("button", { class: "btn danger", disabled: ally, onclick: () => confirm(`Объявить войну: ${n.name}?`) &&
@@ -651,7 +701,7 @@ function panelWorld() {
   if (c) {
     out.push(h("h2", {}, `${c.emoji} ${c.name}`),
       c.motto ? h("div", { class: "muted" }, `«${c.motto}»`) : null,
-      h("div", {}, `Правитель: ${c.ruler} · основана в день ${c.founded_day}`), countryStats(c), relTags(c));
+      h("div", {}, `Правитель: ${c.ruler} · основана в день ${c.founded_day}`), ...countryStats(c), relTags(c));
     if (S.me && S.me.country !== c.id && c.open_borders) {
       out.push(h("div", { class: "row" }, h("button", { class: "btn", onclick: () =>
         (!S.me.country || confirm(`Переехать в ${c.name}?`)) && act("/api/join", { target: c.id }, `Добро пожаловать в ${c.name}`) }, "Вступить")));
@@ -680,14 +730,17 @@ function panelHelp() {
       : "Мир — случайная планета. Карта замкнута, за правым краем снова левый."),
     h("li", {}, `Селишься на свободной земле не ближе ${S.settle_distance} клеток от других и основываешь страну. Ты её первый правитель.`),
     h("li", {}, "Правитель тратит золото, чтобы осваивать соседние клетки, ставит налоги, бюджет армии и решает, пускать ли новых граждан."),
-    h("li", {}, "Каждый день граждане отмечаются: работа даёт золото, служба даёт солдат, агитация поднимает счастье."),
+    h("li", {}, `Каждый день граждане отмечаются: работа даёт золото, пахота +${S.farm_food} еды, служба даёт солдат, агитация поднимает счастье.`),
     h("li", {}, `Раз в ${S.term_days} дня граждане выбирают правителя. Петиция с 3 подписями и большинством активных свергает его досрочно.`),
     h("li", {}, "Когда границы сойдутся, можно воевать с соседями, мириться и заключать союзы. Победитель забирает пограничные клетки."),
-    h("li", {}, "Земля кормит казну: степь +4 золота в день, лес и саванна +3, тайга, джунгли и холмы +2, болото, тундра, пустыня и горы +1. Ледник ничего не даёт, а на море и леднике селиться нельзя."),
+    h("li", {}, "Каждая клетка что-то даёт за ход: степь и саванна — хлеб и золото, лес и тайга — дерево, холмы и горы — железо. Клетка у моря даёт ещё рыбу, а в клетке с рудой (серый ромбик) железа втрое больше. Наведи на клетку, чтобы увидеть доход. Ледник ничего не даёт, а на море и леднике селиться нельзя."),
+    h("li", {}, "Еду едят граждане и солдаты: по одной на гражданина и одну на десяток солдат. Когда амбары пустеют, начинается голод: солдаты разбегаются, счастье падает, работники приносят вдвое меньше, а в армию никто не идёт."),
+    h("li", {}, "Дерево нужно, чтобы осваивать землю. Железо вооружает армию: один кусок на десяток солдат. Безоружная армия дерётся почти вдвое хуже, а каждый бой съедает железо."),
+    h("li", {}, "Склады не бесконечны: больше земли — больше амбаров. Излишки достаются крысам. Лишнее можно продать на чёрном рынке, недостающее купить."),
     h("li", {}, "В горах, холмах, джунглях и болотах наступление часто застревает. Защищаться там проще."),
     h("li", {}, "Планета живёт: каждый ход у берегов земля поднимается или уходит под воду, ползут пустыни и ледники, иногда из моря вырастает вулканический остров. Твоя земля держится крепче ничьей, а столица не тонет никогда."),
     h("li", {}, "Страна без граждан или без смен 7 дней разваливается, земля снова свободна."),
-    h("li", {}, `Раз в день проходит ход. Вестник мира приходит в Telegram-канал, а ${bot} присылает личную сводку.`),
+    h("li", {}, `Раз в день проходит ход. Хроника упадка приходит в Telegram-канал, а ${bot} присылает личную сводку.`),
     h("li", {}, "Голосовать можно через сутки после регистрации и переезда.")),
   ];
 }
@@ -700,7 +753,7 @@ function render() {
   for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("active", b.dataset.tab === tab);
   const panel = document.getElementById("panel");
   const content = tab === "me" ? panelMe() : tab === "world" ? panelWorld() : tab === "news" ?
-    [h("h2", {}, "Вестник мира"), newsList(S.news)] : panelHelp();
+    [h("h2", {}, "Хроника упадка"), newsList(S.news)] : panelHelp();
   panel.replaceChildren(...content.filter(Boolean));
 }
 

@@ -69,7 +69,7 @@ def main(argv=None):
             print("Нужны токен и JUNTA_TELEGRAM_CHAT_ID")
             return 1
         try:
-            telegram.Bot(token).send(cfg.telegram_chat_id, "🛰 Проверка связи. Вестник мира на месте.")
+            telegram.Bot(token).send(cfg.telegram_chat_id, "🕯 Проверка связи. Летописец на месте и уже мрачен.")
         except telegram.TelegramError as e:
             print(f"Не получилось: {e}", file=sys.stderr)
             return 1

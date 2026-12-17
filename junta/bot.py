@@ -13,17 +13,18 @@ from . import auth, game, telegram
 from .db import connect, current_day, get_meta, set_meta, tx
 
 HELP = (
-    "<b>Хунта</b> — общий мир, где каждый может основать страну.\n\n"
+    "<b>Хунта</b> — общий мрачный мир, где каждый может основать страну и довести её до ручки.\n\n"
     "/login — код для входа на сайт\n"
     "/me — моя страна\n"
     "/found Название — поселиться на свободной земле и основать страну\n"
     "/countries — все страны, можно вступить\n"
     "/leave — уехать из страны\n"
-    "/work /army /agitate — отметиться на сегодня\n"
+    "/work /farm /army /agitate — отметиться на сегодня\n"
     "/run Лозунг — пойти в правители\n"
     "/vote — проголосовать\n"
     "/news — новости прошлого дня\n\n"
-    "Войны, указы и карта — на сайте."
+    "Еда, дерево и железо копятся с земли. Без еды голод, без железа армия воюет вилами.\n"
+    "Войны, указы, рынок и карта — на сайте."
 )
 
 COMMANDS = [
@@ -32,6 +33,7 @@ COMMANDS = [
     ("found", "основать страну"),
     ("countries", "список стран"),
     ("work", "работать сегодня"),
+    ("farm", "пахать сегодня"),
     ("army", "служить сегодня"),
     ("agitate", "агитировать сегодня"),
     ("vote", "голосовать"),
@@ -39,7 +41,7 @@ COMMANDS = [
     ("help", "что умеет бот"),
 ]
 
-DUTY_CMD = {"work": "work", "army": "army", "agitate": "propaganda"}
+DUTY_CMD = {"work": "work", "farm": "farm", "army": "army", "agitate": "propaganda"}
 
 
 def esc(s):
@@ -231,7 +233,8 @@ class BotWorker:
     def duty_buttons(self, user):
         if not user["country_id"]:
             return self.site_button()
-        return [[{"text": v, "callback_data": f"duty:{k}"} for k, v in game.DUTIES.items()]]
+        btns = [{"text": v, "callback_data": f"duty:{k}"} for k, v in game.DUTIES.items()]
+        return [btns[i:i + 2] for i in range(0, len(btns), 2)]
 
     def reply(self, msg, text, keyboard=None):
         try:

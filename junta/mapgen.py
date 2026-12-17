@@ -58,11 +58,14 @@ _SUFFIXES = [
     "ань", "ец", "ия", "стан", "ленд", "ов", "енск", "ичи",
 ]
 
+# приглушённые «геральдические» цвета: на тёмной карте читаются, но не кричат
 COLORS = [
-    "#e63946", "#f4a261", "#e9c46a", "#2a9d8f", "#7fb069", "#577590", "#a06cd5",
-    "#4cc9f0", "#f7b2c4", "#ff7f50", "#c9a227", "#90e0ef", "#b5838d", "#ffb703",
-    "#06d6a0", "#ef476f", "#8338ec", "#3a86ff", "#fb5607", "#80b918",
+    "#a3333d", "#b0823a", "#c8bfa8", "#6f8443", "#5d7a8c", "#a5532e", "#7d4a6e",
+    "#3f7f74", "#8d8d82", "#b8a246", "#6a2430", "#7a8796", "#8f8b45", "#c07a45",
+    "#93a585", "#4e5c94", "#9d6a72", "#9a7a4a", "#d4c08a", "#5a3f7a",
 ]
+# шанс, что в клетке лежит железная руда
+DEPOSIT_CHANCE = {"mountains": 0.35, "hills": 0.25, "ocean": 0.02, "ice": 0.0}
 EMOJIS = [
     "🥔", "🥟", "🐈", "🦢", "👡", "🏚", "📶", "😬", "🐸", "🦫", "🍉", "🥒", "🧀", "🐟",
     "🦆", "🐧", "🌭", "🍄", "🧦", "🦔", "🐌", "🥨", "🍩", "🐓", "🦝", "🐹", "🌶", "👑",
@@ -228,8 +231,12 @@ def make_name(rng, used):
     return name
 
 
+def roll_deposit(rng, terrain):
+    return rng.random() < DEPOSIT_CHANCE.get(terrain, 0.03)
+
+
 def generate(seed, world="earth"):
-    """Все клетки планеты: dict(col,row,name,terrain,elevation,moisture).
+    """Все клетки планеты: dict(col,row,name,terrain,elevation,moisture,deposit).
 
     Имя есть только у суши; клетка, которая позже поднимется из моря, получит его тогда.
     """
@@ -267,4 +274,8 @@ def generate(seed, world="earth"):
             terrain = terrain_for(r, elev, moist)
             name = make_name(rng, used) if terrain != "ocean" else ""
             cells.append(dict(col=c, row=r, name=name, terrain=terrain, elevation=elev, moisture=moist))
+    # руду раскладываем отдельным генератором, чтобы не сдвинуть рельеф и имена
+    ore = random.Random(f"{seed}:{world}:ore")
+    for cell in cells:
+        cell["deposit"] = "iron" if roll_deposit(ore, cell["terrain"]) else ""
     return cells

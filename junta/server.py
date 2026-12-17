@@ -255,6 +255,8 @@ def make_handler(cfg):
                 "/api/ruler/peace": lambda: game.offer_peace(conn, user, _int(target, "страна")),
                 "/api/ruler/alliance": lambda: game.offer_alliance(conn, user, _int(target, "страна")),
                 "/api/ruler/break": lambda: game.break_alliance(conn, user, _int(target, "страна")),
+                "/api/ruler/market": lambda: game.market(
+                    conn, user, data.get("item"), _int(data.get("qty"), "количество"), data.get("side")),
             }
             fn = actions.get(path)
             if fn is None:

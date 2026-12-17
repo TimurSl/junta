@@ -3,17 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Хунта</title>
+  <title>Хунта · хроники упадка</title>
+  <meta name="theme-color" content="#08090b">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <header>
-    <div class="logo">🪖 <b>Хунта</b> <span id="day"></span></div>
+    <div class="logo"><b>ХУНТА</b><span class="sub">хроники упадка</span> <span id="day"></span></div>
     <div id="userbox"></div>
   </header>
   <main>
     <section class="mapwrap">
-      <canvas id="map" role="img" aria-label="Карта мира"></canvas>
+      <div class="mapframe"><canvas id="map" role="img" aria-label="Карта мира"></canvas></div>
       <div id="mapctl">
         <button id="zoom-in" class="btn" title="Приблизить">+</button>
         <button id="zoom-out" class="btn" title="Отдалить">−</button>
@@ -28,7 +29,7 @@
       <nav id="tabs">
         <button data-tab="me" class="active">Моя страна</button>
         <button data-tab="world">Страны</button>
-        <button data-tab="news">Новости</button>
+        <button data-tab="news">Хроника</button>
         <button data-tab="help">Как играть</button>
       </nav>
       <div id="panel"></div>

@@ -1,7 +1,11 @@
 """Сквозной тест: настоящий HTTP-сервер на случайном порту."""
 
+import hashlib
+import hmac
 import http.cookiejar
 import json
+import time
+import urllib.parse
 import os
 import tempfile
 import threading
@@ -9,16 +13,20 @@ import unittest
 import urllib.error
 import urllib.request
 
-from junta import server
+from junta import auth, game, server
 from junta.config import Config
-from junta.db import connect, init
+from junta.db import connect, init, tx
+
+TOKEN = "42:api-test-token"
 
 
 class ApiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.cfg = Config(db=os.path.join(cls.tmp.name, "a.sqlite3"), port=0, vote_min_age_hours=0)
+        cls.cfg = Config(db=os.path.join(cls.tmp.name, "a.sqlite3"), port=0, vote_min_age_hours=0,
+                         dev_login=True)
+        os.environ["JUNTA_TELEGRAM_TOKEN"] = TOKEN
         conn = connect(cls.cfg.db)
         init(conn, cls.cfg)
         conn.close()
@@ -31,10 +39,12 @@ class ApiTest(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
         cls.tmp.cleanup()
+        os.environ.pop("JUNTA_TELEGRAM_TOKEN", None)
 
     def client(self):
         jar = http.cookiejar.CookieJar()
         opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        self.opener = opener
 
         def call(path, body=None, headers=None):
             hdrs = {"Content-Type": "application/json", "X-Junta": "1"}
@@ -53,47 +63,80 @@ class ApiTest(unittest.TestCase):
     def test_static_and_state(self):
         with urllib.request.urlopen(self.base + "/") as r:
             self.assertIn("Хунта", r.read().decode())
-            self.assertIn("default-src 'self'", r.headers["Content-Security-Policy"])
+            csp = r.headers["Content-Security-Policy"]
+            self.assertIn("default-src 'self'", csp)
+            self.assertNotIn("unsafe", csp)
         call = self.client()
         code, state, _ = call("/api/state")
         self.assertEqual(code, 200)
         self.assertIsNone(state["me"])
-        self.assertEqual(len(state["countries"]), 8)
+        self.assertGreater(len(state["provinces"]), 100)
 
-    def test_full_flow(self):
+    def test_login_with_bot_code_and_play(self):
+        conn = connect(self.cfg.db)
+        with tx(conn):
+            uid = game.user_by_tg(conn, self.cfg, {"id": 9001, "first_name": "Голубь"}, from_bot=True)
+            code = auth.issue_code(conn, uid)
+        conn.close()
         call = self.client()
-        code, body, headers = call("/api/register", {"username": "Голубь", "password": "123456", "country_id": 2})
-        self.assertEqual(code, 200, body)
+        self.assertEqual(call("/api/checkin", {"duty": "work"})[0], 401)
+        self.assertEqual(call("/api/auth/code", {"code": "12"})[0], 400)
+        status, body, headers = call("/api/auth/code", {"code": code})
+        self.assertEqual(status, 200, body)
         self.assertIn("HttpOnly", headers["Set-Cookie"])
+        self.assertEqual(call("/api/auth/code", {"code": code})[0], 400)  # одноразовый
         _, state, _ = call("/api/state")
         self.assertEqual(state["me"]["name"], "Голубь")
-        self.assertEqual(state["me"]["country"], 2)
+        self.assertIsNone(state["me"]["country"])
+        status, body, _ = call("/api/found", {"name": "Голубятня", "emoji": "🐓"})
+        self.assertEqual(status, 200, body)
+        _, state, _ = call("/api/state")
+        self.assertTrue(state["me"]["is_ruler"])
         self.assertEqual(call("/api/checkin", {"duty": "army"})[0], 200)
         self.assertEqual(call("/api/checkin", {"duty": "army"})[0], 400)
         self.assertEqual(call("/api/run", {"slogan": "Крошки всем"})[0], 200)
-        uid = state["me"]["id"]
         self.assertEqual(call("/api/vote", {"candidate": uid})[0], 200)
-        code, body, _ = call("/api/ruler/war", {"target": 1})
-        self.assertEqual(code, 400)
-        self.assertIn("правитель", body["error"])
+        self.assertEqual(call("/api/ruler/policy", {"tax": 10, "open_borders": False})[0], 200)
+        status, body, _ = call("/api/ruler/settle", {"col": -5, "row": 0})
+        self.assertEqual(status, 400)
         self.assertEqual(call("/api/logout", {})[0], 200)
         self.assertEqual(call("/api/checkin", {"duty": "work"})[0], 401)
-        self.assertEqual(call("/api/login", {"username": "голубь", "password": "123456"})[0], 200)
+
+    def test_widget_redirect_login(self):
+        data = {"id": "9100", "first_name": "Виджет", "auth_date": str(int(time.time()))}
+        check = "\n".join(f"{k}={data[k]}" for k in sorted(data))
+        data["hash"] = hmac.new(hashlib.sha256(TOKEN.encode()).digest(), check.encode(),
+                                hashlib.sha256).hexdigest()
+        call = self.client()
+        with self.opener.open(self.base + "/auth/telegram?" + urllib.parse.urlencode(data)) as r:
+            self.assertEqual(r.status, 200)  # редирект на главную
+        _, state, _ = call("/api/state")
+        self.assertEqual(state["me"]["name"], "Виджет")
+        data["first_name"] = "Хакер"
+        with self.opener.open(self.base + "/auth/telegram?" + urllib.parse.urlencode(data)) as r:
+            self.assertIn("error=", r.url)
+
+    def test_code_bruteforce_limited(self):
+        call = self.client()
+        codes = [call("/api/auth/code", {"code": f"{i:06d}"})[1]["error"] for i in range(12)]
+        self.assertIn("Слишком много", codes[-1])
+        conn = connect(self.cfg.db)
+        with tx(conn):
+            conn.execute("DELETE FROM ratelimit")
+        conn.close()
 
     def test_csrf_and_junk(self):
         call = self.client()
-        code, _, _ = call("/api/register", {"username": "x1x", "password": "123456"}, {"X-Junta": ""})
-        self.assertEqual(code, 403)
-        code, _, _ = call("/api/register", {"username": "x1x", "password": "123456"},
-                          {"Content-Type": "application/x-www-form-urlencoded"})
-        self.assertEqual(code, 403)
-        code, body, _ = call("/api/vote", {"candidate": "1; DROP TABLE"})
-        self.assertEqual(code, 401)
-        call("/api/register", {"username": "x2x", "password": "123456"})
-        code, body, _ = call("/api/vote", {"candidate": "1; DROP TABLE"})
-        self.assertEqual(code, 400)
-        code, _, _ = call("/api/nope", {})
-        self.assertEqual(code, 404)
+        self.assertEqual(call("/api/auth/dev", {"name": "x"}, {"X-Junta": ""})[0], 403)
+        self.assertEqual(call("/api/auth/dev", {"name": "x"},
+                              {"Content-Type": "application/x-www-form-urlencoded"})[0], 403)
+        self.assertEqual(call("/api/vote", {"candidate": "1; DROP TABLE"})[0], 401)
+        self.assertEqual(call("/api/auth/dev", {"name": "Тестер"})[0], 200)
+        self.assertEqual(call("/api/vote", {"candidate": "1; DROP TABLE"})[0], 400)
+        self.assertEqual(call("/api/nope", {})[0], 404)
+
+    def test_dev_login_off_by_default(self):
+        self.assertFalse(Config().dev_login)
 
 
 if __name__ == "__main__":

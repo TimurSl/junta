@@ -1,33 +1,40 @@
-"""Генерация вымышленного материка Бардакия на гексагональной сетке.
+"""Случайный мир на гексагональной сетке.
 
 Сетка в координатах «odd-r»: каждая нечётная строка сдвинута вправо на полгекса.
-Каждая клетка суши — провинция. Страны растут из стартовых столиц волной (BFS),
-поэтому получаются связными.
+Суша получается из сглаженного шума: несколько материков и островов. Каждая клетка
+суши — провинция без хозяина, пока там никто не поселился.
 """
 
 import random
 
-WIDTH = 16
-HEIGHT = 10
+WIDTH = 36
+HEIGHT = 22
 
-COUNTRIES = [
-    # name, emoji, color
-    ("Картофляндия", "🥔", "#c9a227"),
-    ("Республика Пельмень", "🥟", "#f7b2c4"),
-    ("Кошачий Халифат", "🐈", "#f4a261"),
-    ("Гусиная Федерация", "🦢", "#7fb069"),
-    ("Империя Тапка", "👡", "#577590"),
-    ("Соединённые Штаты Подъезда", "🏚", "#a06cd5"),
-    ("Великое Герцогство Вайфай", "📶", "#4cc9f0"),
-    ("Народная Республика Кринж", "😬", "#e63946"),
-]
+TERRAIN = {
+    "plain": "равнина",
+    "forest": "лес",
+    "hills": "холмы",
+    "swamp": "болото",
+}
 
 _ROOTS = [
     "Пельмен", "Тапк", "Гус", "Огурц", "Батон", "Кринж", "Мем", "Борщ",
     "Сырник", "Котлет", "Шаурм", "Вайфа", "Кот", "Голуб", "Пирожк", "Хрущ",
-    "Кефир", "Чебурек", "Квас", "Пряник",
+    "Кефир", "Чебурек", "Квас", "Пряник", "Блин", "Вареник", "Кабачк", "Сал",
+    "Морков", "Крендел", "Бублик", "Пончик", "Самовар", "Валенк", "Тазик",
+    "Бобр", "Ёж", "Енот", "Хомяк", "Карп", "Лещ", "Пингвин", "Утк", "Жаб",
 ]
-_SUFFIXES = ["ово", "ск", "град", "поль", "инск", "еевка", "бург", "ополь"]
+_SUFFIXES = ["ово", "ск", "град", "поль", "инск", "еевка", "бург", "ополь", "ино", "овка"]
+
+COLORS = [
+    "#e63946", "#f4a261", "#e9c46a", "#2a9d8f", "#7fb069", "#577590", "#a06cd5",
+    "#4cc9f0", "#f7b2c4", "#ff7f50", "#c9a227", "#90e0ef", "#b5838d", "#ffb703",
+    "#06d6a0", "#ef476f", "#8338ec", "#3a86ff", "#fb5607", "#80b918",
+]
+EMOJIS = [
+    "🥔", "🥟", "🐈", "🦢", "👡", "🏚", "📶", "😬", "🐸", "🦫", "🍉", "🥒", "🧀", "🐟",
+    "🦆", "🐧", "🌭", "🍄", "🧦", "🦔", "🐌", "🥨", "🍩", "🐓", "🦝", "🐹", "🌶", "👑",
+]
 
 
 def neighbors(col, row):
@@ -41,83 +48,63 @@ def neighbors(col, row):
             yield c, r
 
 
-def _land_mask(rng):
-    """Овальный материк с рваными краями и парой озёр."""
-    land = set()
-    cx, cy = (WIDTH - 1) / 2, (HEIGHT - 1) / 2
-    for r in range(HEIGHT):
-        for c in range(WIDTH):
-            x = c + (0.5 if r % 2 else 0)
-            d = ((x - cx) / (WIDTH / 2)) ** 2 + ((r - cy) / (HEIGHT / 2)) ** 2
-            if d < 0.78 + rng.uniform(-0.18, 0.18):
-                land.add((c, r))
-    # озёра внутри
-    inner = [p for p in land if all(n in land for n in neighbors(*p))]
-    for p in rng.sample(inner, k=min(3, len(inner))):
-        land.discard(p)
-    # оставляем только самый большой связный кусок
-    best = set()
-    seen = set()
-    for p in land:
-        if p in seen:
-            continue
-        comp, stack = set(), [p]
-        while stack:
-            q = stack.pop()
-            if q in comp:
-                continue
-            comp.add(q)
-            stack.extend(n for n in neighbors(*q) if n in land and n not in comp)
-        seen |= comp
-        if len(comp) > len(best):
-            best = comp
-    return best
+def hex_distance(a, b):
+    def cube(p):
+        q = p[0] - (p[1] - (p[1] & 1)) // 2
+        return q, p[1]
+    (q1, r1), (q2, r2) = cube(a), cube(b)
+    return max(abs(q1 - q2), abs(r1 - r2), abs((q1 + r1) - (q2 + r2)))
 
 
-def generate(seed):
-    """Возвращает (countries, provinces).
+def _noise(rng, w, h, scale):
+    """Случайные значения в узлах грубой решётки, сглаженно интерполированные."""
+    gw, gh = w // scale + 2, h // scale + 2
+    grid = [[rng.random() for _ in range(gw)] for _ in range(gh)]
+    out = {}
+    for r in range(h):
+        for c in range(w):
+            x, y = c / scale, r / scale
+            x0, y0 = int(x), int(y)
+            fx, fy = x - x0, y - y0
+            fx, fy = fx * fx * (3 - 2 * fx), fy * fy * (3 - 2 * fy)
+            a = grid[y0][x0] * (1 - fx) + grid[y0][x0 + 1] * fx
+            b = grid[y0 + 1][x0] * (1 - fx) + grid[y0 + 1][x0 + 1] * fx
+            out[(c, r)] = a * (1 - fy) + b * fy
+    return out
 
-    provinces: список dict(col,row,name,owner,capital), owner — индекс страны.
-    """
+
+def generate(seed, land_share=0.5):
+    """Возвращает список провинций: dict(col,row,name,terrain)."""
     rng = random.Random(seed)
-    land = _land_mask(rng)
-    cells = sorted(land, key=lambda p: (p[1], p[0]))
+    big, small = _noise(rng, WIDTH, HEIGHT, 6), _noise(rng, WIDTH, HEIGHT, 3)
+    height = {}
+    for (c, r), v in big.items():
+        edge = min(c, r, WIDTH - 1 - c, HEIGHT - 1 - r)
+        fade = min(1.0, edge / 3)  # края карты уходят в океан
+        height[(c, r)] = (0.7 * v + 0.3 * small[(c, r)]) * fade
+    cut = sorted(height.values())[int(len(height) * (1 - land_share))]
+    land = {p for p, v in height.items() if v >= cut}
+    land = {p for p in land if any(n in land for n in neighbors(*p))}
 
-    # столицы: жадно выбираем самые удалённые друг от друга клетки
-    def dist(a, b):
-        ax, bx = a[0] + (0.5 if a[1] % 2 else 0), b[0] + (0.5 if b[1] % 2 else 0)
-        return (ax - bx) ** 2 + (a[1] - b[1]) ** 2
-
-    capitals = [rng.choice(cells)]
-    while len(capitals) < len(COUNTRIES):
-        capitals.append(max(cells, key=lambda p: min(dist(p, c) for c in capitals)))
-
-    # растим по одной клетке за раз, всегда самую маленькую страну, чтобы размеры были близки
-    owner = {cap: i for i, cap in enumerate(capitals)}
-    size = [1] * len(capitals)
-    while len(owner) < len(land):
-        grown = False
-        for i in sorted(range(len(capitals)), key=lambda k: (size[k], rng.random())):
-            options = sorted({n for p, o in owner.items() if o == i
-                              for n in neighbors(*p) if n in land and n not in owner})
-            if options:
-                owner[rng.choice(options)] = i
-                size[i] += 1
-                grown = True
-                break
-        if not grown:
-            break
-
+    wet = _noise(rng, WIDTH, HEIGHT, 4)
     names = set()
     provinces = []
-    for c, r in cells:
-        while True:
+    for c, r in sorted(land, key=lambda p: (p[1], p[0])):
+        for _ in range(50):
             name = rng.choice(_ROOTS) + rng.choice(_SUFFIXES)
             if name not in names:
-                names.add(name)
                 break
-        provinces.append(
-            {"col": c, "row": r, "name": name, "owner": owner[(c, r)],
-             "capital": (c, r) in capitals}
-        )
-    return COUNTRIES, provinces
+        else:
+            name = f"{name}-{len(names)}"
+        names.add(name)
+        h, w = height[(c, r)], wet[(c, r)]
+        if h > cut + 0.18:
+            terrain = "hills"
+        elif w > 0.68:
+            terrain = "swamp"
+        elif w > 0.45:
+            terrain = "forest"
+        else:
+            terrain = "plain"
+        provinces.append({"col": c, "row": r, "name": name, "terrain": terrain})
+    return provinces

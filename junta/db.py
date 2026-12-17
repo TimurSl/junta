@@ -12,15 +12,20 @@ CREATE TABLE IF NOT EXISTS countries (
     name TEXT NOT NULL,
     emoji TEXT NOT NULL,
     color TEXT NOT NULL,
-    gold INTEGER NOT NULL DEFAULT 100,
-    soldiers INTEGER NOT NULL DEFAULT 50,
+    founder_id INTEGER,
+    founded_day INTEGER NOT NULL,
+    gold INTEGER NOT NULL DEFAULT 60,
+    soldiers INTEGER NOT NULL DEFAULT 10,
     happiness INTEGER NOT NULL DEFAULT 60,
     tax INTEGER NOT NULL DEFAULT 25,
     military INTEGER NOT NULL DEFAULT 25,
+    open_borders INTEGER NOT NULL DEFAULT 1,
     ruler_id INTEGER,
     ruler_since_day INTEGER NOT NULL DEFAULT 0,
     motto TEXT NOT NULL DEFAULT '',
     last_decree_day INTEGER NOT NULL DEFAULT -1,
+    settle_day INTEGER NOT NULL DEFAULT -1,
+    settled_today INTEGER NOT NULL DEFAULT 0,
     alive INTEGER NOT NULL DEFAULT 1
 );
 
@@ -29,26 +34,33 @@ CREATE TABLE IF NOT EXISTS provinces (
     col INTEGER NOT NULL,
     row INTEGER NOT NULL,
     name TEXT NOT NULL,
-    owner_id INTEGER NOT NULL REFERENCES countries(id),
+    terrain TEXT NOT NULL,
+    owner_id INTEGER REFERENCES countries(id),
     capital INTEGER NOT NULL DEFAULT 0,
     UNIQUE (col, row)
 );
 
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,
-    username TEXT NOT NULL,
-    name_key TEXT NOT NULL UNIQUE,
-    pw_hash TEXT NOT NULL,
+    tg_id INTEGER NOT NULL UNIQUE,
+    tg_username TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
     created_at REAL NOT NULL,
-    reg_ip TEXT NOT NULL DEFAULT '',
-    country_id INTEGER NOT NULL REFERENCES countries(id),
-    citizen_since REAL NOT NULL,
-    emigrated_at REAL NOT NULL DEFAULT 0,
+    country_id INTEGER REFERENCES countries(id),
+    citizen_since REAL NOT NULL DEFAULT 0,
+    moved_at REAL NOT NULL DEFAULT 0,
+    bot_chat INTEGER NOT NULL DEFAULT 0,
     banned INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    expires_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS login_codes (
+    code_hash TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id),
     expires_at REAL NOT NULL
 );
@@ -187,20 +199,10 @@ def init(conn, cfg):
     if get_meta(conn, "initialized") == "1":
         return False
     with tx(conn):
-        countries, provinces = mapgen.generate(cfg.seed)
-        for i, (name, emoji, color) in enumerate(countries, start=1):
+        for p in mapgen.generate(cfg.seed):
             conn.execute(
-                "INSERT INTO countries(id,name,emoji,color) VALUES(?,?,?,?)",
-                (i, name, emoji, color),
-            )
-            conn.execute(
-                "INSERT INTO elections(country_id,opened_day,closes_day) VALUES(?,?,?)",
-                (i, 1, 1 + cfg.term_days),
-            )
-        for p in provinces:
-            conn.execute(
-                "INSERT INTO provinces(col,row,name,owner_id,capital) VALUES(?,?,?,?,?)",
-                (p["col"], p["row"], p["name"], p["owner"] + 1, int(p["capital"])),
+                "INSERT INTO provinces(col,row,name,terrain) VALUES(?,?,?,?)",
+                (p["col"], p["row"], p["name"], p["terrain"]),
             )
         set_meta(conn, "day", 1)
         set_meta(conn, "seed", cfg.seed)
@@ -208,6 +210,6 @@ def init(conn, cfg):
         conn.execute(
             "INSERT INTO news(day,created_at,kind,text) VALUES(1,?,?,?)",
             (time.time(), "system",
-             "🌍 На карте появился материк Бардакия. Восемь держав, ноль здравого смысла."),
+             "🌍 Из океана поднялся новый мир. Земля свободна, заселяйтесь и основывайте страны."),
         )
     return True

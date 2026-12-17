@@ -1,52 +1,18 @@
-import base64
+"""Сессии, одноразовые коды входа из бота и лимиты."""
+
 import hashlib
-import hmac
-import re
 import secrets
 import time
 
 SESSION_TTL = 30 * 24 * 3600
-USERNAME_RE = re.compile(r"^[A-Za-z0-9_\u0400-\u04FF]{3,20}$")
-
-_N, _R, _P = 2 ** 14, 8, 1
+CODE_TTL = 5 * 60
 
 
 class AuthError(Exception):
     pass
 
 
-def hash_password(password):
-    salt = secrets.token_bytes(16)
-    dk = hashlib.scrypt(password.encode(), salt=salt, n=_N, r=_R, p=_P, dklen=32)
-    b = base64.b64encode
-    return f"scrypt${_N}${_R}${_P}${b(salt).decode()}${b(dk).decode()}"
-
-
-def verify_password(password, stored):
-    try:
-        algo, n, r, p, salt, dk = stored.split("$")
-        if algo != "scrypt":
-            return False
-        salt, dk = base64.b64decode(salt), base64.b64decode(dk)
-        got = hashlib.scrypt(password.encode(), salt=salt, n=int(n), r=int(r),
-                             p=int(p), dklen=len(dk))
-        return hmac.compare_digest(got, dk)
-    except (ValueError, TypeError):
-        return False
-
-
-# фиктивный хэш, чтобы на несуществующего пользователя тратить столько же времени
-_DUMMY = hash_password(secrets.token_hex(8))
-
-
-def validate_credentials(username, password):
-    if not isinstance(username, str) or not USERNAME_RE.match(username):
-        raise AuthError("Ник: 3–20 символов, буквы, цифры или _")
-    if not isinstance(password, str) or not (6 <= len(password) <= 200):
-        raise AuthError("Пароль: от 6 до 200 символов")
-
-
-def _token_hash(token):
+def _h(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
@@ -54,7 +20,7 @@ def create_session(conn, user_id):
     token = secrets.token_urlsafe(32)
     conn.execute(
         "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)",
-        (_token_hash(token), user_id, time.time() + SESSION_TTL),
+        (_h(token), user_id, time.time() + SESSION_TTL),
     )
     return token
 
@@ -62,31 +28,46 @@ def create_session(conn, user_id):
 def session_user(conn, token):
     if not token or len(token) > 100:
         return None
-    row = conn.execute(
+    return conn.execute(
         "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id "
         "WHERE s.token_hash=? AND s.expires_at>? AND u.banned=0",
-        (_token_hash(token), time.time()),
+        (_h(token), time.time()),
     ).fetchone()
-    return row
 
 
 def drop_session(conn, token):
-    conn.execute("DELETE FROM sessions WHERE token_hash=?", (_token_hash(token),))
+    conn.execute("DELETE FROM sessions WHERE token_hash=?", (_h(token),))
 
 
-def name_key(username):
-    """Ключ для сравнения ников без учёта регистра (в том числе кириллицы)."""
-    return username.casefold().replace("ё", "е")
+def normalize_code(code):
+    if not isinstance(code, str):
+        return ""
+    return "".join(ch for ch in code if ch.isdigit())
 
 
-def check_login(conn, username, password):
-    row = conn.execute("SELECT * FROM users WHERE name_key=?", (name_key(username),)).fetchone()
+def issue_code(conn, user_id):
+    """Новый 6-значный код для входа на сайт. Старые коды пользователя сгорают."""
+    conn.execute("DELETE FROM login_codes WHERE user_id=? OR expires_at<?", (user_id, time.time()))
+    while True:
+        code = f"{secrets.randbelow(10 ** 6):06d}"
+        if not conn.execute("SELECT 1 FROM login_codes WHERE code_hash=?", (_h(code),)).fetchone():
+            break
+    conn.execute("INSERT INTO login_codes(code_hash,user_id,expires_at) VALUES(?,?,?)",
+                 (_h(code), user_id, time.time() + CODE_TTL))
+    return code
+
+
+def redeem_code(conn, code):
+    """Возвращает user_id и гасит код, либо None."""
+    code = normalize_code(code)
+    if len(code) != 6:
+        return None
+    row = conn.execute("SELECT user_id FROM login_codes WHERE code_hash=? AND expires_at>?",
+                       (_h(code), time.time())).fetchone()
     if row is None:
-        verify_password(password, _DUMMY)
         return None
-    if row["banned"] or not verify_password(password, row["pw_hash"]):
-        return None
-    return row
+    conn.execute("DELETE FROM login_codes WHERE code_hash=?", (_h(code),))
+    return row["user_id"]
 
 
 def rate_limited(conn, key, limit, window):

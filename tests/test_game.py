@@ -1,319 +1,401 @@
+import hashlib
+import hmac
+import json
 import os
 import random
 import tempfile
 import time
 import unittest
+import urllib.parse
 
-from junta import auth, game, mapgen, telegram
+from junta import auth, bot, game, mapgen, telegram
 from junta.config import Config
 from junta.db import connect, current_day, init, tx
-
-PW = "secret123"
 
 
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.cfg = Config(db=os.path.join(self.tmp.name, "t.sqlite3"), vote_min_age_hours=0,
-                          reg_per_ip_per_day=100, reg_per_hour_global=1000)
+        self.cfg = Config(db=os.path.join(self.tmp.name, "t.sqlite3"), vote_min_age_hours=0)
         self.conn = connect(self.cfg.db)
         init(self.conn, self.cfg)
-        self.n = 0
+        self.rng = random.Random(7)
+        self.next_tg = 1000
 
     def tearDown(self):
         self.conn.close()
         self.tmp.cleanup()
 
-    def user(self, country=1, name=None):
-        self.n += 1
-        uid, _ = game.register(self.conn, self.cfg, name or f"user{self.n}", PW, f"10.0.0.{self.n}", country)
-        return uid
-
-    def u(self, uid):
-        return self.conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
-
-    def c(self, cid):
-        return game.country(self.conn, cid)
-
-    def make_ruler(self, uid, cid):
+    def user(self, name="Вася"):
+        self.next_tg += 1
         with tx(self.conn):
-            self.conn.execute("UPDATE countries SET ruler_id=?, ruler_since_day=? WHERE id=?",
-                              (uid, current_day(self.conn), cid))
+            uid = game.user_by_tg(self.conn, self.cfg, {"id": self.next_tg, "first_name": name})
+        return game.get_user(self.conn, uid)
 
-    def tick(self, seed=0):
-        return game.tick(self.conn, self.cfg, rng=random.Random(seed), force=True)
+    def fresh(self, u):
+        return game.get_user(self.conn, u["id"])
+
+    def found(self, u, name, **kw):
+        return game.found_country(self.conn, self.cfg, u, name, rng=self.rng, **kw)
+
+    def unlock_move(self, u):
+        with tx(self.conn):
+            self.conn.execute("UPDATE users SET moved_at=0 WHERE id=?", (u["id"],))
 
 
 class MapTest(unittest.TestCase):
-    def test_every_country_has_land_and_is_connected(self):
-        countries, provinces = mapgen.generate(1337)
-        cells = {(p["col"], p["row"]): p["owner"] for p in provinces}
-        for i in range(len(countries)):
-            mine = [k for k, o in cells.items() if o == i]
-            self.assertGreaterEqual(len(mine), 5)
-            seen, stack = set(), [mine[0]]
-            while stack:
-                q = stack.pop()
-                if q in seen:
-                    continue
-                seen.add(q)
-                stack += [n for n in mapgen.neighbors(*q) if cells.get(n) == i]
-            self.assertEqual(len(seen), len(mine), f"страна {i} разорвана")
-        self.assertEqual(sum(p["capital"] for p in provinces), len(countries))
-        self.assertEqual(len({p["name"] for p in provinces}), len(provinces))
+    def test_world_is_random_but_reproducible(self):
+        a, b, c = mapgen.generate(1), mapgen.generate(1), mapgen.generate(2)
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, c)
+        self.assertGreater(len(a), mapgen.WIDTH * mapgen.HEIGHT * 0.25)
+        cells = {(p["col"], p["row"]) for p in a}
+        for p in a:  # одиночных островов из одной клетки нет
+            self.assertTrue(any(n in cells for n in mapgen.neighbors(p["col"], p["row"])))
+        self.assertLessEqual({p["terrain"] for p in a}, set(mapgen.TERRAIN))
+
+    def test_hex_distance(self):
+        self.assertEqual(mapgen.hex_distance((0, 0), (0, 0)), 0)
+        for n in mapgen.neighbors(5, 5):
+            self.assertEqual(mapgen.hex_distance((5, 5), n), 1)
+        for n in mapgen.neighbors(4, 4):
+            self.assertEqual(mapgen.hex_distance((4, 4), n), 1)
 
 
-class AuthTest(Base):
-    def test_password_is_hashed(self):
-        uid = self.user()
-        stored = self.u(uid)["pw_hash"]
-        self.assertNotIn(PW, stored)
-        self.assertTrue(auth.verify_password(PW, stored))
-        self.assertFalse(auth.verify_password("nope", stored))
+class AccountTest(Base):
+    def test_one_player_per_telegram_account(self):
+        with tx(self.conn):
+            a = game.user_by_tg(self.conn, self.cfg, {"id": 42, "first_name": "Пётр", "username": "petr"})
+            b = game.user_by_tg(self.conn, self.cfg, {"id": 42, "first_name": "Пётр2"})
+        self.assertEqual(a, b)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0], 1)
 
-    def test_login_and_bad_password(self):
-        self.user(name="Тимур_1")
-        uid, token = game.login(self.conn, self.cfg, "тимур_1", PW, "1.1.1.1")
-        self.assertEqual(auth.session_user(self.conn, token)["id"], uid)
+    def test_new_account_limit(self):
+        self.cfg.new_accounts_per_hour = 2
+        self.user()
+        self.user()
         with self.assertRaises(game.GameError):
-            game.login(self.conn, self.cfg, "Тимур_1", "wrong", "1.1.1.1")
+            self.user()
 
-    def test_duplicate_and_bad_names(self):
-        self.user(name="gus")
-        with self.assertRaises(game.GameError):
-            game.register(self.conn, self.cfg, "GUS", PW, "9.9.9.9")
-        with self.assertRaises(auth.AuthError):
-            game.register(self.conn, self.cfg, "<script>", PW, "9.9.9.9")
-        with self.assertRaises(auth.AuthError):
-            game.register(self.conn, self.cfg, "okname", "123", "9.9.9.9")
+    def test_login_code_is_one_time_and_expires(self):
+        u = self.user()
+        with tx(self.conn):
+            code = auth.issue_code(self.conn, u["id"])
+        self.assertEqual(len(code), 6)
+        with tx(self.conn):
+            self.assertIsNone(auth.redeem_code(self.conn, "000000" if code != "000000" else "111111"))
+            self.assertEqual(auth.redeem_code(self.conn, f" {code[:3]} {code[3:]} "), u["id"])
+            self.assertIsNone(auth.redeem_code(self.conn, code))
+            code2 = auth.issue_code(self.conn, u["id"])
+            self.conn.execute("UPDATE login_codes SET expires_at=0")
+            self.assertIsNone(auth.redeem_code(self.conn, code2))
 
-    def test_registration_limit_per_ip(self):
-        self.cfg.reg_per_ip_per_day = 2
-        game.register(self.conn, self.cfg, "aaa", PW, "5.5.5.5")
-        game.register(self.conn, self.cfg, "bbb", PW, "5.5.5.5")
-        with self.assertRaises(game.GameError):
-            game.register(self.conn, self.cfg, "ccc", PW, "5.5.5.5")
-        game.register(self.conn, self.cfg, "ddd", PW, "6.6.6.6")
+    def test_new_code_burns_old(self):
+        u = self.user()
+        with tx(self.conn):
+            c1 = auth.issue_code(self.conn, u["id"])
+            c2 = auth.issue_code(self.conn, u["id"])
+            if c1 != c2:
+                self.assertIsNone(auth.redeem_code(self.conn, c1))
+            self.assertEqual(auth.redeem_code(self.conn, c2), u["id"])
 
-    def test_login_rate_limit(self):
-        self.cfg.login_per_ip_15min = 3
-        self.user(name="zzz")
-        for _ in range(3):
+
+class TelegramAuthTest(unittest.TestCase):
+    TOKEN = "123456:TEST-token"
+
+    def widget(self, **over):
+        data = {"id": "77", "first_name": "Аня", "username": "anya", "auth_date": str(int(time.time()))}
+        data.update(over)
+        check = "\n".join(f"{k}={data[k]}" for k in sorted(data))
+        secret = hashlib.sha256(self.TOKEN.encode()).digest()
+        data["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        return data
+
+    def test_widget_ok(self):
+        info = telegram.verify_login_widget(self.widget(), self.TOKEN)
+        self.assertEqual(info["id"], 77)
+
+    def test_widget_tampered_or_old(self):
+        d = self.widget()
+        d["id"] = "78"
+        with self.assertRaises(telegram.TelegramError):
+            telegram.verify_login_widget(d, self.TOKEN)
+        with self.assertRaises(telegram.TelegramError):
+            telegram.verify_login_widget(self.widget(auth_date=str(int(time.time()) - 3 * 86400)), self.TOKEN)
+        with self.assertRaises(telegram.TelegramError):
+            telegram.verify_login_widget(self.widget(), "other:token")
+
+    def test_webapp(self):
+        pairs = {"auth_date": str(int(time.time())), "query_id": "q",
+                 "user": json.dumps({"id": 5, "first_name": "Бот"})}
+        check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+        secret = hmac.new(b"WebAppData", self.TOKEN.encode(), hashlib.sha256).digest()
+        pairs["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        init_data = urllib.parse.urlencode(pairs)
+        self.assertEqual(telegram.verify_webapp(init_data, self.TOKEN)["id"], 5)
+        with self.assertRaises(telegram.TelegramError):
+            telegram.verify_webapp(init_data.replace("query_id=q", "query_id=x"), self.TOKEN)
+
+
+class SettleTest(Base):
+    def test_found_country_and_distance(self):
+        a = self.user("Аня")
+        cid = self.found(a, "Картофляндия")
+        a = self.fresh(a)
+        c = game.country(self.conn, cid)
+        self.assertEqual(a["country_id"], cid)
+        self.assertEqual(c["ruler_id"], a["id"])
+        self.assertGreaterEqual(game.provinces_of(self.conn, cid), 1)
+        self.assertIsNotNone(game.open_election(self.conn, cid))
+        cap = self.conn.execute("SELECT * FROM provinces WHERE owner_id=? AND capital=1", (cid,)).fetchone()
+        b = self.user("Боря")
+        with self.assertRaises(game.GameError):  # рядом со столицей селиться нельзя
+            self.found(b, "Соседия", col=cap["col"], row=cap["row"])
+        cid2 = self.found(b, "Дальняя")  # случайное место всегда далеко от других
+        cap2 = self.conn.execute("SELECT * FROM provinces WHERE owner_id=? AND capital=1", (cid2,)).fetchone()
+        self.assertGreaterEqual(mapgen.hex_distance((cap["col"], cap["row"]), (cap2["col"], cap2["row"])),
+                                self.cfg.settle_distance)
+
+    def test_name_rules(self):
+        a, b = self.user(), self.user()
+        self.found(a, "Борщ")
+        for bad in ("борщ", "x" * 31, "   "):
             with self.assertRaises(game.GameError):
-                game.login(self.conn, self.cfg, "zzz", "bad", "7.7.7.7")
-        with self.assertRaisesRegex(game.GameError, "15 минут"):
-            game.login(self.conn, self.cfg, "zzz", PW, "7.7.7.7")
+                self.found(b, bad)
 
-    def test_new_country_goes_to_smallest(self):
-        for _ in range(8):
-            self.user(country=None)
-        counts = [r[0] for r in self.conn.execute(
-            "SELECT COUNT(*) FROM users GROUP BY country_id")]
-        self.assertEqual(sorted(counts), [1] * 8)
+    def test_settle_neighbour_cell(self):
+        a = self.user()
+        cid = self.found(a, "Огурцово")
+        cells = {(p["col"], p["row"]): p for p in self.conn.execute("SELECT * FROM provinces")}
+        target = next(k for k, p in cells.items() if p["owner_id"] is None and any(
+            cells.get(n) is not None and cells[n]["owner_id"] == cid for n in mapgen.neighbors(*k)))
+        before = game.country(self.conn, cid)["gold"]
+        game.settle(self.conn, self.cfg, self.fresh(a), *target)
+        self.assertLess(game.country(self.conn, cid)["gold"], before)
+        self.assertEqual(self.conn.execute("SELECT owner_id FROM provinces WHERE col=? AND row=?",
+                                           target).fetchone()[0], cid)
+        far = next(k for k, p in cells.items() if p["owner_id"] is None and all(
+            mapgen.hex_distance(k, q) > 3 for q, pp in cells.items() if pp["owner_id"] == cid))
+        with self.assertRaises(game.GameError):
+            game.settle(self.conn, self.cfg, self.fresh(a), *far)
+
+    def test_join_leave_and_cooldown(self):
+        a, b = self.user("Аня"), self.user("Боря")
+        cid = self.found(a, "Сырники")
+        game.join_country(self.conn, b, cid)
+        self.assertEqual(game.citizens(self.conn, cid), 2)
+        with self.assertRaises(game.GameError):  # переезжать часто нельзя
+            game.leave_country(self.conn, self.fresh(b))
+        self.unlock_move(b)
+        game.leave_country(self.conn, self.fresh(b))
+        self.assertIsNone(self.fresh(b)["country_id"])
+        game.set_policy(self.conn, self.fresh(a), open_borders=False)
+        with self.assertRaises(game.GameError):
+            game.join_country(self.conn, self.fresh(b), cid)
+
+    def test_last_citizen_leaving_frees_land(self):
+        a = self.user()
+        cid = self.found(a, "Пустошь")
+        self.unlock_move(a)
+        game.leave_country(self.conn, self.fresh(a))
+        self.assertEqual(game.provinces_of(self.conn, cid), 0)
+        self.assertEqual(game.country(self.conn, cid)["alive"], 0)
 
 
 class ElectionTest(Base):
-    def test_vote_winner_becomes_ruler(self):
-        a, b, v1, v2, v3 = (self.user(1) for _ in range(5))
-        game.run_for_office(self.conn, self.cfg, self.u(a), "Пельмени каждому")
-        game.run_for_office(self.conn, self.cfg, self.u(b), "Налоги в пельменях")
-        for v in (v1, v2):
-            game.vote(self.conn, self.cfg, self.u(v), a)
-        game.vote(self.conn, self.cfg, self.u(v3), b)
+    def test_votes_decide(self):
+        a, b, c = self.user("Аня"), self.user("Боря"), self.user("Вика")
+        cid = self.found(a, "Демократия")
+        for u in (b, c):
+            game.join_country(self.conn, u, cid)
+        game.run_for_office(self.conn, self.cfg, self.fresh(b), "Пельмени каждому")
+        game.vote(self.conn, self.cfg, self.fresh(a), b["id"])
+        game.vote(self.conn, self.cfg, self.fresh(c), b["id"])
         for _ in range(self.cfg.term_days):
-            self.tick()
-        self.assertEqual(self.c(1)["ruler_id"], a)
-        # новый цикл выборов открыт, кандидатов нет
-        el = game.open_election(self.conn, 1)
-        self.assertEqual(el["closes_day"], current_day(self.conn) + self.cfg.term_days)
+            for u in (a, b, c):
+                game.checkin(self.conn, self.fresh(u), "work")
+            game.tick(self.conn, self.cfg, self.rng, force=True)
+        self.assertEqual(game.country(self.conn, cid)["ruler_id"], b["id"])
 
-    def test_new_accounts_cannot_vote(self):
+    def test_incumbent_stays_without_votes(self):
+        a = self.user()
+        cid = self.found(a, "Тишина")
+        for _ in range(self.cfg.term_days + 1):
+            game.checkin(self.conn, self.fresh(a), "work")
+            game.tick(self.conn, self.cfg, self.rng, force=True)
+        self.assertEqual(game.country(self.conn, cid)["ruler_id"], a["id"])
+
+    def test_fresh_citizens_cannot_vote(self):
         self.cfg.vote_min_age_hours = 24
-        a = self.user(1)
+        a = self.user()
+        self.found(a, "Осторожность")
         with self.assertRaises(game.GameError):
-            game.run_for_office(self.conn, self.cfg, self.u(a), "Я тут первый день")
-        with tx(self.conn):
-            self.conn.execute("UPDATE users SET created_at=?, citizen_since=? WHERE id=?",
-                              (time.time() - 90000, time.time() - 90000, a))
-        game.run_for_office(self.conn, self.cfg, self.u(a), "Теперь можно")
-
-    def test_votes_from_emigrants_do_not_count(self):
-        a, v = self.user(1), self.user(1)
-        game.run_for_office(self.conn, self.cfg, self.u(a), "Голосуй")
-        game.vote(self.conn, self.cfg, self.u(v), a)
-        game.emigrate(self.conn, self.u(v), 2)
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM votes").fetchone()[0], 0)
-
-    def test_lottery_when_nobody_votes(self):
-        a = self.user(1)
-        game.checkin(self.conn, self.u(a), "work")
-        for _ in range(self.cfg.term_days):
-            self.tick()
-        self.assertEqual(self.c(1)["ruler_id"], a)
-
-    def test_pigeon_rules_empty_country(self):
-        for _ in range(self.cfg.term_days):
-            self.tick()
-        self.assertIsNone(self.c(3)["ruler_id"])
+            game.run_for_office(self.conn, self.cfg, self.fresh(a), "Я")
 
     def test_revolution(self):
-        r = self.user(1)
-        self.make_ruler(r, 1)
-        rebels = [self.user(1) for _ in range(3)]
-        for x in rebels:
-            game.checkin(self.conn, self.u(x), "propaganda")
-            game.sign_petition(self.conn, self.cfg, self.u(x))
-        day, items = self.tick()
-        self.assertIsNone(self.c(1)["ruler_id"])
-        self.assertTrue(any("Революция" in t for t in items))
-        with self.assertRaises(game.GameError):
-            game.sign_petition(self.conn, self.cfg, self.u(rebels[0]))
-
-
-class EconomyTest(Base):
-    def test_checkin_once_per_day(self):
-        a = self.user(1)
-        game.checkin(self.conn, self.u(a), "work")
-        with self.assertRaises(game.GameError):
-            game.checkin(self.conn, self.u(a), "army")
-        self.tick()
-        game.checkin(self.conn, self.u(a), "army")
-
-    def test_workers_bring_gold_soldiers_from_service(self):
-        w = [self.user(1) for _ in range(5)]
-        s = [self.user(2) for _ in range(5)]
-        for x in w:
-            game.checkin(self.conn, self.u(x), "work")
-        for x in s:
-            game.checkin(self.conn, self.u(x), "army")
-        with tx(self.conn):
-            self.conn.execute("UPDATE countries SET military=0")
-        g1, s2 = self.c(1)["gold"], self.c(2)["soldiers"]
-        game._economy(self.conn, 1, game._counts(self.conn, 1), random.Random(1), [])
-        self.assertGreater(self.c(1)["gold"] - g1, self.c(2)["gold"] - 100)
-        self.assertGreaterEqual(self.c(2)["soldiers"], s2 + 10 - (s2 + 10) // 10)
-
-    def test_high_tax_makes_people_sad(self):
-        with tx(self.conn):
-            self.conn.execute("UPDATE countries SET tax=50 WHERE id=1")
-            self.conn.execute("UPDATE countries SET tax=10 WHERE id=2")
-        game._economy(self.conn, 1, {}, random.Random(1), [])
-        self.assertLess(self.c(1)["happiness"], self.c(2)["happiness"])
-
-    def test_ruler_only_policy(self):
-        a, b = self.user(1), self.user(1)
-        self.make_ruler(a, 1)
-        game.set_policy(self.conn, self.u(a), tax=50, military=75, motto="Больше тапок")
-        self.assertEqual(self.c(1)["tax"], 50)
-        with self.assertRaises(game.GameError):
-            game.set_policy(self.conn, self.u(b), tax=10)
-        with self.assertRaises(game.GameError):
-            game.set_policy(self.conn, self.u(a), tax=99)
-        game.decree(self.conn, self.u(a), "Все пьют квас")
-        with self.assertRaises(game.GameError):
-            game.decree(self.conn, self.u(a), "И ещё один")
-
-    def test_tick_guard(self):
-        self.tick()
-        day, _ = game.tick(self.conn, self.cfg)
-        self.assertIsNone(day)
+        users = [self.user(f"u{i}") for i in range(4)]
+        cid = self.found(users[0], "Тирания")
+        for u in users[1:]:
+            game.join_country(self.conn, u, cid)
+            game.sign_petition(self.conn, self.cfg, self.fresh(u))
+        game.tick(self.conn, self.cfg, self.rng, force=True)
+        self.assertIsNone(game.country(self.conn, cid)["ruler_id"])
 
 
 class WarTest(Base):
-    def pair(self):
-        a = 1
-        b = sorted(game.neighbours_of(self.conn, a))[0]
-        far = next(c for c in range(2, 9) if c != b and c not in game.neighbours_of(self.conn, a))
-        return a, b, far
-
-    def test_war_only_with_neighbours_and_capture(self):
-        a, b, far = self.pair()
-        ra = self.user(a)
-        self.make_ruler(ra, a)
-        with self.assertRaises(game.GameError):
-            game.declare_war(self.conn, self.u(ra), far)
-        game.declare_war(self.conn, self.u(ra), b)
+    def neighbours(self):
+        a, b = self.user("Аня"), self.user("Боря")
+        ca = self.found(a, "Север")
+        cb = self.found(b, "Юг")
+        # делаем границу: отдаём Югу клетку рядом с Севером
+        cells = {(p["col"], p["row"]): p for p in self.conn.execute("SELECT * FROM provinces")}
+        k = next(k for k, p in cells.items() if p["owner_id"] is None and any(
+            cells.get(n) is not None and cells[n]["owner_id"] == ca for n in mapgen.neighbors(*k)))
         with tx(self.conn):
-            self.conn.execute("UPDATE countries SET soldiers=1000 WHERE id=?", (a,))
-            self.conn.execute("UPDATE countries SET soldiers=1 WHERE id=?", (b,))
-        before = self.conn.execute("SELECT COUNT(*) FROM provinces WHERE owner_id=?", (a,)).fetchone()[0]
-        game._wars(self.conn, 1, {}, random.Random(3), out := [])
-        after = self.conn.execute("SELECT COUNT(*) FROM provinces WHERE owner_id=?", (a,)).fetchone()[0]
-        self.assertGreater(after, before)
-        self.assertTrue(out)
+            self.conn.execute("UPDATE provinces SET owner_id=? WHERE col=? AND row=?", (cb, *k))
+        return a, b, ca, cb
 
-    def test_annexation_moves_citizens(self):
-        a, b, _ = self.pair()
-        citizen = self.user(b)
+    def test_war_takes_land(self):
+        a, b, ca, cb = self.neighbours()
+        self.assertIn(cb, game.neighbours_of(self.conn, ca))
         with tx(self.conn):
-            self.conn.execute("INSERT INTO wars(attacker,defender,started_day) VALUES(?,?,1)", (a, b))
-            self.conn.execute("UPDATE countries SET soldiers=100000 WHERE id=?", (a,))
-            self.conn.execute("UPDATE countries SET soldiers=0 WHERE id=?", (b,))
-        for i in range(40):
-            if not self.c(b)["alive"]:
+            self.conn.execute("UPDATE countries SET soldiers=500 WHERE id=?", (ca,))
+            self.conn.execute("UPDATE countries SET soldiers=1 WHERE id=?", (cb,))
+        before = game.provinces_of(self.conn, ca)
+        game.declare_war(self.conn, self.fresh(a), cb)
+        for _ in range(3):
+            game.tick(self.conn, self.cfg, self.rng, force=True)
+        self.assertGreater(game.provinces_of(self.conn, ca), before)
+
+    def test_only_neighbours_and_peace(self):
+        a, b, ca, cb = self.neighbours()
+        c = self.user("Вика")
+        cc = self.found(c, "Далёкая")
+        if cc not in game.neighbours_of(self.conn, ca):
+            with self.assertRaises(game.GameError):
+                game.declare_war(self.conn, self.fresh(a), cc)
+        game.declare_war(self.conn, self.fresh(a), cb)
+        game.offer_peace(self.conn, self.fresh(a), cb)
+        self.assertTrue(game.at_war(self.conn, ca, cb))
+        game.offer_peace(self.conn, self.fresh(b), ca)
+        self.assertFalse(game.at_war(self.conn, ca, cb))
+
+    def test_conquered_citizens_move(self):
+        a, b, ca, cb = self.neighbours()
+        with tx(self.conn):  # отнимаем у Юга всё, кроме одной клетки на границе (ниже)
+            self.conn.execute("UPDATE provinces SET owner_id=NULL, capital=0 WHERE owner_id=?", (cb,))
+            self.conn.execute("UPDATE countries SET soldiers=900 WHERE id=?", (ca,))
+            self.conn.execute("UPDATE countries SET soldiers=0 WHERE id=?", (cb,))
+        # возвращаем Югу одну пограничную клетку
+        cells = {(p["col"], p["row"]): p for p in self.conn.execute("SELECT * FROM provinces")}
+        k = next(k for k, p in cells.items() if p["owner_id"] is None and p["terrain"] != "hills" and any(
+            cells.get(n) is not None and cells[n]["owner_id"] == ca for n in mapgen.neighbors(*k)))
+        with tx(self.conn):
+            self.conn.execute("UPDATE provinces SET owner_id=?, capital=1 WHERE col=? AND row=?", (cb, *k))
+        game.declare_war(self.conn, self.fresh(a), cb)
+        for _ in range(3):
+            game.tick(self.conn, self.cfg, random.Random(1), force=True)
+            if not game.country(self.conn, cb)["alive"]:
                 break
-            with tx(self.conn):
-                game._wars(self.conn, 1, {}, random.Random(i), [])
-                self.conn.execute("UPDATE countries SET soldiers=0 WHERE id=?", (b,))
-        self.assertFalse(self.c(b)["alive"])
-        self.assertEqual(self.u(citizen)["country_id"], a)
-        self.assertFalse(game.at_war(self.conn, a, b))
+        self.assertEqual(game.country(self.conn, cb)["alive"], 0)
+        self.assertEqual(self.fresh(b)["country_id"], ca)
 
-    def test_peace_and_alliance_need_both_sides(self):
-        a, b, _ = self.pair()
-        ra, rb = self.user(a), self.user(b)
-        self.make_ruler(ra, a)
-        self.make_ruler(rb, b)
-        game.declare_war(self.conn, self.u(ra), b)
-        game.offer_peace(self.conn, self.u(ra), b)
-        self.assertTrue(game.at_war(self.conn, a, b))
-        game.offer_peace(self.conn, self.u(rb), a)
-        self.assertFalse(game.at_war(self.conn, a, b))
-        game.offer_alliance(self.conn, self.u(rb), a)
-        game.offer_alliance(self.conn, self.u(ra), b)
-        self.assertTrue(game.allied(self.conn, a, b))
+
+class TickTest(Base):
+    def test_economy_and_guard(self):
+        a = self.user()
+        cid = self.found(a, "Казна")
+        game.checkin(self.conn, self.fresh(a), "work")
         with self.assertRaises(game.GameError):
-            game.declare_war(self.conn, self.u(ra), b)
-
-    def test_full_tick_runs_with_wars(self):
-        a, b, _ = self.pair()
+            game.checkin(self.conn, self.fresh(a), "army")
         with tx(self.conn):
-            self.conn.execute("INSERT INTO wars(attacker,defender,started_day) VALUES(?,?,1)", (a, b))
-        for i in range(10):
-            day, items = self.tick(seed=i)
-            self.assertTrue(items)
-        self.assertEqual(current_day(self.conn), 11)
-        state = game.public_state(self.conn, self.cfg, self.u(self.user(None)))
-        self.assertEqual(len(state["countries"]), 8)
+            self.conn.execute("UPDATE countries SET military=0 WHERE id=?", (cid,))
+        before = game.country(self.conn, cid)["gold"]
+        day, items = game.tick(self.conn, self.cfg, random.Random(3), force=True)
+        self.assertEqual(current_day(self.conn), day + 1)
+        self.assertTrue(items)
+        self.assertGreater(game.country(self.conn, cid)["gold"], before)
+        self.assertEqual(game.tick(self.conn, self.cfg, self.rng), (None, []))
+
+    def test_idle_country_ruins(self):
+        a = self.user()
+        cid = self.found(a, "Лень")
+        for _ in range(self.cfg.ruin_after_days + 1):
+            game.tick(self.conn, self.cfg, self.rng, force=True)
+        self.assertEqual(game.country(self.conn, cid)["alive"], 0)
+        self.assertIsNone(self.fresh(a)["country_id"])
+
+    def test_state_json(self):
+        a = self.user()
+        self.found(a, "Сайт")
+        s = game.public_state(self.conn, self.cfg, self.fresh(a))
+        json.dumps(s, ensure_ascii=False)
+        self.assertTrue(s["me"]["is_ruler"])
+        self.assertEqual(len(s["countries"]), 1)
+        self.assertIsNone(game.public_state(self.conn, self.cfg)["me"])
 
 
-class TelegramTest(unittest.TestCase):
-    def test_digest_is_escaped(self):
-        text = telegram.format_digest(5, ["<b>взлом</b>", "мир"], "https://x")
-        self.assertIn("&lt;b&gt;взлом", text)
-        self.assertIn("день 5", text)
+class FakeBot:
+    def __init__(self):
+        self.sent = []
+        self.calls = []
 
-    def test_send_message_payload(self):
-        import io
-        import json
-        seen = {}
+    def send(self, chat_id, text, keyboard=None):
+        self.sent.append((chat_id, text, keyboard))
 
-        class Resp(io.BytesIO):
-            def __enter__(self):
-                return self
+    def call(self, method, **kw):
+        self.calls.append((method, kw))
+        return {}
 
-            def __exit__(self, *a):
-                return False
 
-        def opener(req, timeout):
-            seen["url"] = req.full_url
-            seen["body"] = json.loads(req.data)
-            return Resp(b'{"ok": true}')
+class BotTest(Base):
+    def msg(self, text, tg_id=500, name="Гоша"):
+        return {"update_id": 1, "message": {"chat": {"id": tg_id, "type": "private"},
+                                            "from": {"id": tg_id, "first_name": name}, "text": text}}
 
-        self.assertTrue(telegram.send_message("TOKEN", "@chan", "привет", opener=opener))
-        self.assertIn("/botTOKEN/sendMessage", seen["url"])
-        self.assertEqual(seen["body"]["chat_id"], "@chan")
-        self.assertFalse(telegram.send_message("", "@chan", "x"))
+    def test_login_code_and_commands(self):
+        fb = FakeBot()
+        w = bot.BotWorker(self.cfg, fb)
+        w.handle(self.conn, self.msg("/start login"))
+        code = fb.sent[-1][1].split("<code>")[1].split("</code>")[0]
+        with tx(self.conn):
+            uid = auth.redeem_code(self.conn, code)
+        self.assertEqual(game.get_user(self.conn, uid)["tg_id"], 500)
+        w.handle(self.conn, self.msg("/found Бот-страна"))
+        self.assertIn("основана", fb.sent[-1][1])
+        w.handle(self.conn, self.msg("/work"))
+        self.assertIn("записал", fb.sent[-1][1])
+        w.handle(self.conn, self.msg("/me"))
+        self.assertIn("Бот-страна", fb.sent[-1][1])
+        w.handle(self.conn, self.msg("/work"))
+        self.assertIn("⚠️", fb.sent[-1][1])
+
+    def test_group_messages_ignored_and_callbacks(self):
+        fb = FakeBot()
+        w = bot.BotWorker(self.cfg, fb)
+        w.handle(self.conn, {"update_id": 2, "message": {"chat": {"id": -5, "type": "group"},
+                                                         "from": {"id": 9, "first_name": "x"}, "text": "/me"}})
+        self.assertEqual(fb.sent, [])
+        a = self.user("Аня")
+        cid = self.found(a, "Колбасия")
+        w.handle(self.conn, {"update_id": 3, "callback_query": {"id": "c1", "data": f"join:{cid}",
+                                                                "from": {"id": 600, "first_name": "Миша"}}})
+        self.assertEqual(game.citizens(self.conn, cid), 2)
+        self.assertEqual(fb.calls[-1][0], "answerCallbackQuery")
+
+    def test_broadcast(self):
+        self.cfg.telegram_chat_id = "@news"
+        fb = FakeBot()
+        w = bot.BotWorker(self.cfg, fb)
+        w.handle(self.conn, self.msg("/found Вестия"))
+        day, items = game.tick(self.conn, self.cfg, self.rng, force=True)
+        fb.sent.clear()
+        n = bot.broadcast(self.conn, self.cfg, fb, day, items, pause=0)
+        self.assertEqual(n, 2)
+        self.assertEqual(fb.sent[0][0], "@news")
+        self.assertIn("Вестник мира", fb.sent[0][1])
+        self.assertEqual(fb.sent[1][0], 500)
+        self.assertIn("Вестия", fb.sent[1][1])
 
 
 if __name__ == "__main__":

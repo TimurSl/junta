@@ -6,7 +6,11 @@ import os
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import auth, game
+import hashlib
+import threading
+import urllib.parse
+
+from . import auth, game, telegram
 from .db import connect, tx
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -15,8 +19,11 @@ COOKIE = "junta_session"
 MAX_BODY = 8 * 1024
 
 SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self'; "
-                               "script-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+    # telegram.org нужен для кнопки входа через Telegram и для запуска внутри Telegram
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data: https://t.me https://telegram.org; "
+                               "style-src 'self'; script-src 'self' https://telegram.org; "
+                               "frame-src https://oauth.telegram.org; "
+                               "frame-ancestors 'self' https://web.telegram.org; base-uri 'none'",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "same-origin",
 }
@@ -92,6 +99,8 @@ def make_handler(cfg):
                 if ctype.startswith("text/") or ctype.endswith("javascript"):
                     ctype += "; charset=utf-8"
                 return self._send(200, body, ctype, {"Cache-Control": "no-cache"})
+            if path == "/auth/telegram":
+                return self.widget_login()
             conn = connect(cfg.db)
             try:
                 if path == "/api/state":
@@ -102,6 +111,34 @@ def make_handler(cfg):
             finally:
                 conn.close()
             self.json(404, {"error": "Не найдено"})
+
+        def redirect(self, location, extra=None):
+            h = {"Location": location, "Cache-Control": "no-store"}
+            h.update(extra or {})
+            self._send(302, b"", "text/plain", h)
+
+        def widget_login(self):
+            """Кнопка Telegram Login Widget перенаправляет сюда с подписанными данными."""
+            query = self.path.split("?", 1)[1] if "?" in self.path else ""
+            data = dict(urllib.parse.parse_qsl(query[:2048]))
+            conn = connect(cfg.db)
+            try:
+                info = telegram.verify_login_widget(data, cfg.telegram_token())
+                with tx(conn):
+                    if auth.rate_limited(conn, f"login:{self.client_ip()}", cfg.login_per_ip_15min, 900):
+                        raise game.GameError("Слишком много попыток входа")
+                    uid = game.user_by_tg(conn, cfg, info)
+                    token = auth.create_session(conn, uid)
+                return self.redirect("/", self.set_cookie(token, auth.SESSION_TTL))
+            except (telegram.TelegramError, game.GameError, OSError) as e:
+                return self.redirect("/?error=" + urllib.parse.quote(str(e)[:120]))
+            finally:
+                conn.close()
+
+        def login_with(self, conn, uid):
+            with tx(conn):
+                token = auth.create_session(conn, uid)
+            return self.json(200, {"ok": True}, self.set_cookie(token, auth.SESSION_TTL))
 
         # ------------------------------------------------ POST
         def do_POST(self):
@@ -132,15 +169,33 @@ def make_handler(cfg):
 
         def route(self, conn, path, data):
             ip = self.client_ip()
-            if path == "/api/register":
-                cid = data.get("country_id")
-                if cid is not None:
-                    cid = _int(cid, "страна")
-                _, token = game.register(conn, cfg, data.get("username"), data.get("password"), ip, cid)
-                return self.json(200, {"ok": True}, self.set_cookie(token, auth.SESSION_TTL))
-            if path == "/api/login":
-                _, token = game.login(conn, cfg, data.get("username"), data.get("password"), ip)
-                return self.json(200, {"ok": True}, self.set_cookie(token, auth.SESSION_TTL))
+            if path == "/api/auth/code":
+                with tx(conn):
+                    if auth.rate_limited(conn, f"code:{ip}", cfg.code_attempts_per_ip_15min, 900):
+                        raise game.GameError("Слишком много попыток. Подожди 15 минут")
+                    uid = auth.redeem_code(conn, data.get("code"))
+                if uid is None:
+                    raise game.GameError("Код не подошёл или устарел. Попроси новый у бота: /login")
+                return self.login_with(conn, uid)
+            if path == "/api/auth/webapp":
+                try:
+                    info = telegram.verify_webapp(data.get("init_data"), cfg.telegram_token())
+                except telegram.TelegramError as e:
+                    raise game.GameError(str(e))
+                with tx(conn):
+                    if auth.rate_limited(conn, f"login:{ip}", cfg.login_per_ip_15min, 900):
+                        raise game.GameError("Слишком много попыток входа")
+                    uid = game.user_by_tg(conn, cfg, info)
+                return self.login_with(conn, uid)
+            if path == "/api/auth/dev" and cfg.dev_login:
+                name = data.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    raise game.GameError("Нужно имя")
+                # отрицательный id никогда не совпадёт с настоящим Telegram
+                fake = -int(hashlib.sha256(name.strip().encode()).hexdigest()[:12], 16)
+                with tx(conn):
+                    uid = game.user_by_tg(conn, cfg, {"id": fake, "first_name": name.strip()})
+                return self.login_with(conn, uid)
 
             tok = self.token()
             user = auth.session_user(conn, tok)
@@ -155,18 +210,27 @@ def make_handler(cfg):
                     raise game.GameError("Помедленнее, товарищ")
 
             target = data.get("target")
+
+            def opt_int(key, label):
+                return None if data.get(key) is None else _int(data.get(key), label)
+
             actions = {
+                "/api/found": lambda: game.found_country(
+                    conn, cfg, user, data.get("name"), data.get("emoji"),
+                    opt_int("col", "колонка"), opt_int("row", "строка")),
+                "/api/join": lambda: game.join_country(conn, user, _int(target, "страна")),
+                "/api/leave": lambda: game.leave_country(conn, user),
                 "/api/checkin": lambda: game.checkin(conn, user, data.get("duty")),
                 "/api/run": lambda: game.run_for_office(conn, cfg, user, data.get("slogan")),
                 "/api/withdraw": lambda: game.withdraw(conn, user),
                 "/api/vote": lambda: game.vote(conn, cfg, user, _int(data.get("candidate"), "кандидат")),
                 "/api/petition": lambda: game.sign_petition(conn, cfg, user),
-                "/api/emigrate": lambda: game.emigrate(conn, user, _int(target, "страна")),
+                "/api/ruler/settle": lambda: game.settle(
+                    conn, cfg, user, _int(data.get("col"), "колонка"), _int(data.get("row"), "строка")),
                 "/api/ruler/policy": lambda: game.set_policy(
-                    conn, user,
-                    tax=None if data.get("tax") is None else _int(data.get("tax"), "налог"),
-                    military=None if data.get("military") is None else _int(data.get("military"), "бюджет"),
-                    motto=data.get("motto")),
+                    conn, user, tax=opt_int("tax", "налог"), military=opt_int("military", "бюджет"),
+                    motto=data.get("motto"),
+                    open_borders=None if data.get("open_borders") is None else bool(data.get("open_borders"))),
                 "/api/ruler/decree": lambda: game.decree(conn, user, data.get("text")),
                 "/api/ruler/war": lambda: game.declare_war(conn, user, _int(target, "страна")),
                 "/api/ruler/peace": lambda: game.offer_peace(conn, user, _int(target, "страна")),
@@ -187,6 +251,14 @@ def serve(cfg):
     from .db import init
     init(conn, cfg)
     conn.close()
+    token = cfg.telegram_token()
+    if token:
+        from .bot import BotWorker
+        worker = BotWorker(cfg, telegram.Bot(token))
+        threading.Thread(target=worker.run, name="telegram-bot", daemon=True).start()
+        print("Telegram-бот запущен", flush=True)
+    else:
+        print("Telegram не настроен: вход через Telegram и бот выключены", flush=True)
     httpd = ThreadingHTTPServer((cfg.host, cfg.port), make_handler(cfg))
     httpd.daemon_threads = True
     print(f"Хунта слушает http://{cfg.host}:{cfg.port}", flush=True)

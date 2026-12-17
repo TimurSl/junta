@@ -16,8 +16,13 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 0; min-h
 #map polygon { stroke: #0b0d12; stroke-width: 1.2; cursor: pointer; transition: filter .1s; }
 #map polygon:hover { filter: brightness(1.25); }
 #map polygon.mine { stroke: #fff; stroke-width: 2.4; }
-#map polygon.dead { opacity: .4; }
-#map text { pointer-events: none; font-size: 13px; }
+#map polygon.free { stroke: #26332a; stroke-width: .8; }
+#map polygon.hint { stroke: #f4a261; stroke-width: 1.6; stroke-dasharray: 3 2; }
+#map polygon.sel { stroke: #fff; stroke-width: 2.6; stroke-dasharray: none; }
+#legend .lg { cursor: pointer; }
+#tg-widget { min-height: 44px; margin: 6px 0; }
+a { color: var(--accent); }
+#map text { pointer-events: none; font-size: 11px; }
 #tooltip { position: absolute; background: #000c; padding: 6px 10px; border-radius: 6px; pointer-events: none;
            font-size: 13px; white-space: nowrap; }
 #legend { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 10px; font-size: 13px; }

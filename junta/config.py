@@ -23,14 +23,23 @@ class Config:
     term_days: int = 3
     # сколько часов должно пройти с регистрации/получения гражданства до права голоса
     vote_min_age_hours: int = 24
-    # анти-мультиакк
-    reg_per_ip_per_day: int = 3
-    reg_per_hour_global: int = 40
-    login_per_ip_15min: int = 15
+    # анти-мультиакк: один аккаунт = один Telegram-аккаунт, плюс лимиты
+    new_accounts_per_hour: int = 60
+    code_attempts_per_ip_15min: int = 10
+    login_per_ip_15min: int = 30
     actions_per_user_minute: int = 60
+    # минимальное расстояние (в гексах) от чужой страны до новой столицы
+    settle_distance: int = 3
+    # сколько провинций можно освоить за ход
+    settle_per_day: int = 2
+    # страна без активных граждан столько ходов разваливается
+    ruin_after_days: int = 7
     # telegram
     telegram_token_file: str = ""
     telegram_chat_id: str = ""
+    telegram_bot_username: str = ""
+    # вход без Telegram для локальной разработки и тестов. На сервере не включать!
+    dev_login: bool = False
 
     @classmethod
     def from_env(cls, env=None):

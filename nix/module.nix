@@ -18,12 +18,20 @@ self: {
       JUNTA_SEED = toString cfg.seed;
       JUNTA_TERM_DAYS = toString cfg.termDays;
       JUNTA_VOTE_MIN_AGE_HOURS = toString cfg.voteMinAgeHours;
-      JUNTA_REG_PER_IP_PER_DAY = toString cfg.registrationsPerIpPerDay;
-      JUNTA_REG_PER_HOUR_GLOBAL = toString cfg.registrationsPerHour;
+      JUNTA_NEW_ACCOUNTS_PER_HOUR = toString cfg.newAccountsPerHour;
+      JUNTA_SETTLE_DISTANCE = toString cfg.settleDistance;
+      JUNTA_RUIN_AFTER_DAYS = toString cfg.ruinAfterDays;
     }
     // optionalAttrs (cfg.telegram.chatId != null) {
       JUNTA_TELEGRAM_CHAT_ID = cfg.telegram.chatId;
+    }
+    // optionalAttrs (cfg.telegram.botUsername != null) {
+      JUNTA_TELEGRAM_BOT_USERNAME = cfg.telegram.botUsername;
     };
+
+  credentials = optionalAttrs (cfg.telegram.tokenFile != null) {
+    LoadCredential = "telegram-token:${cfg.telegram.tokenFile}";
+  };
 
   hardening = {
     User = "junta";
@@ -50,7 +58,7 @@ self: {
   };
 in {
   options.services.junta = {
-    enable = mkEnableOption "Хунта, браузерная стратегия с выборами и войнами";
+    enable = mkEnableOption "Хунта, общая стратегия с выборами и войнами, вход через Telegram";
 
     package = mkOption {
       type = types.package;
@@ -110,14 +118,22 @@ in {
       description = "Через сколько часов после регистрации или переезда можно голосовать.";
     };
 
-    registrationsPerIpPerDay = mkOption {
+    newAccountsPerHour = mkOption {
       type = types.ints.positive;
-      default = 3;
+      default = 60;
+      description = "Сколько новых игроков (Telegram-аккаунтов) пускать в час на всю игру.";
     };
 
-    registrationsPerHour = mkOption {
+    settleDistance = mkOption {
       type = types.ints.positive;
-      default = 40;
+      default = 3;
+      description = "Не ближе скольких клеток от чужой страны можно основать новую.";
+    };
+
+    ruinAfterDays = mkOption {
+      type = types.ints.positive;
+      default = 7;
+      description = "Через сколько ходов без активности страна разваливается.";
     };
 
     tickAt = mkOption {
@@ -130,12 +146,21 @@ in {
       tokenFile = mkOption {
         type = types.nullOr types.path;
         default = null;
-        description = "Файл с токеном бота от BotFather (например, путь из agenix). В store не попадает.";
+        description = ''
+          Файл с токеном бота от BotFather (например, путь из agenix). В store не попадает.
+          С токеном включаются вход через Telegram, бот и рассылки.
+        '';
+      };
+      botUsername = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "junta_game_bot";
+        description = "Имя бота без @. Если не задано, игра спросит его у Telegram сама.";
       };
       chatId = mkOption {
         type = types.nullOr types.str;
         default = null;
-        example = "@bardakia_news";
+        example = "@junta_news";
         description = "Канал или чат, куда бот постит новости дня. Бот должен быть там админом.";
       };
     };
@@ -150,7 +175,7 @@ in {
     users.groups.junta = {};
 
     systemd.services.junta = {
-      description = "Хунта: веб-сервер";
+      description = "Хунта: веб-сервер и Telegram-бот";
       wantedBy = ["multi-user.target"];
       after = ["network.target"];
       environment = env;
@@ -161,7 +186,8 @@ in {
           ExecStart = "${lib.getExe cfg.package} serve";
           Restart = "on-failure";
           RestartSec = 5;
-        };
+        }
+        // credentials;
     };
 
     systemd.services.junta-tick = {
@@ -175,9 +201,7 @@ in {
           Type = "oneshot";
           ExecStart = "${lib.getExe cfg.package} tick";
         }
-        // optionalAttrs (cfg.telegram.tokenFile != null) {
-          LoadCredential = "telegram-token:${cfg.telegram.tokenFile}";
-        };
+        // credentials;
     };
 
     systemd.timers.junta-tick = {

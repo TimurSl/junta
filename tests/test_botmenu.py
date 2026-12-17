@@ -6,7 +6,7 @@ import unittest
 from junta import bot, botmenu, culture, game, notify, season
 from junta.db import current_day, tx
 
-from test_game import Base, FakeBot, WarTest
+from tests.test_game import Base, FakeBot, WarTest
 
 
 def buttons(kb):

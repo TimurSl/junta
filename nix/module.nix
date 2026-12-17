@@ -23,6 +23,8 @@ self: {
       JUNTA_NEW_ACCOUNTS_PER_HOUR = toString cfg.newAccountsPerHour;
       JUNTA_SETTLE_DISTANCE = toString cfg.settleDistance;
       JUNTA_RUIN_AFTER_DAYS = toString cfg.ruinAfterDays;
+      JUNTA_SEASON_DAYS = toString cfg.seasonDays;
+      JUNTA_ADMINS = lib.concatMapStringsSep "," toString cfg.admins;
     }
     // optionalAttrs (cfg.telegram.chatId != null) {
       JUNTA_TELEGRAM_CHAT_ID = cfg.telegram.chatId;
@@ -148,6 +150,19 @@ in {
       type = types.ints.positive;
       default = 7;
       description = "Через сколько ходов без активности страна разваливается.";
+    };
+
+    seasonDays = mkOption {
+      type = types.ints.positive;
+      default = 45;
+      description = "Длина сезона в ходах. В конце сезона Зал славы и новый мир.";
+    };
+
+    admins = mkOption {
+      type = types.listOf types.int;
+      default = [];
+      example = [123456789];
+      description = "Telegram id модераторов: видят жалобы, скрывают текст и банят.";
     };
 
     tickAt = mkOption {

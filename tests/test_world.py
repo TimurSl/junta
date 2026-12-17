@@ -7,7 +7,7 @@ from unittest import mock
 from junta import culture, diplomacy, game, mapgen, season, tech
 from junta.db import current_day, get_meta, set_meta, tx
 
-from test_game import Base, WarTest
+from tests.test_game import Base, WarTest
 
 QUIET = [("В стране {c} ничего не случилось.", {})]
 

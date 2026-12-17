@@ -160,6 +160,39 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(call("/api/vote", {"candidate": "1; DROP TABLE"})[0], 400)
         self.assertEqual(call("/api/nope", {})[0], 404)
 
+    def test_v6_features(self):
+        a, b = self.client(), self.client()
+        self.assertEqual(a("/api/auth/dev", {"name": "Правитель А"})[0], 200)
+        self.assertEqual(b("/api/auth/dev", {"name": "Правитель Б"})[0], 200)
+        self.assertEqual(a("/api/found", {"name": "Апи-Север"})[0], 200)
+        self.assertEqual(b("/api/found", {"name": "Апи-Юг"})[0], 200)
+        st = a("/api/state")[1]
+        self.assertIn("season", st)
+        self.assertIn("tools", st["techs"])
+        me = st["me"]
+        self.assertIn("tech", me)
+        self.assertEqual(me["letters"], [])
+        cb = b("/api/state")[1]["me"]["country"]
+        self.assertEqual(a("/api/ruler/research", {"tech": "tools"})[0], 200)
+        self.assertEqual(a("/api/ruler/settle_best", {})[0], 200)
+        self.assertEqual(a("/api/ruler/flag", {"pattern": "h3", "colors": ["red", "white", "blue"]})[0], 200)
+        self.assertEqual(a("/api/ruler/flag", {"pattern": "h3", "colors": [["x"], "white", "blue"]})[0], 400)
+        self.assertEqual(a("/api/ruler/anthem", {"text": "Ой, картошка"})[0], 200)
+        self.assertEqual(a("/api/ruler/letter", {"target": cb, "text": "Мир?"})[0], 200)
+        letters = b("/api/state")[1]["me"]["letters"]
+        self.assertEqual(letters[0]["text"], "Мир?")
+        self.assertEqual(b("/api/report", {"kind": "letter", "id": letters[0]["id"]})[0], 200)
+        self.assertEqual(b("/api/report", {"kind": ["letter"], "id": 1})[0], 400)
+        code, res, _ = a("/api/ruler/treaty", {"target": cb, "kind": "pact"})
+        self.assertEqual((code, res["signed"]), (200, False))
+        self.assertTrue(b("/api/ruler/treaty", {"target": me["country"], "kind": "pact"})[1]["signed"])
+        self.assertEqual(a("/api/post", {"text": "Слава картошке"})[0], 200)
+        pid = b("/api/state")[1]["posts"][0]["id"]
+        self.assertEqual(b("/api/post/like", {"id": pid})[0], 200)
+        self.assertTrue(a("/api/state")[1]["posts"][0]["likes"] == 1)
+        self.assertEqual(a("/api/season/aid", {"amount": 5})[0], 400)  # кризиса нет
+        self.assertEqual(a("/api/mod", {"kind": "post", "id": pid, "action": "ban"})[0], 400)
+
     def test_dev_login_off_by_default(self):
         self.assertFalse(Config().dev_login)
 

@@ -11,7 +11,7 @@ import hashlib
 import threading
 import urllib.parse
 
-from . import auth, game, telegram
+from . import auth, culture, diplomacy, game, notify, season, tech, telegram
 from .db import connect, tx
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -183,6 +183,8 @@ def make_handler(cfg):
                 return self.route(conn, path, data)
             except (game.GameError, auth.AuthError) as e:
                 return self.json(400, {"error": str(e)})
+            except (TypeError, ValueError, KeyError):  # кривые типы в JSON
+                return self.json(400, {"error": "Плохой запрос"})
             finally:
                 conn.close()
 
@@ -261,11 +263,45 @@ def make_handler(cfg):
                 "/api/ruler/market": lambda: game.market(
                     conn, user, data.get("item"), _int(data.get("qty"), "количество"), data.get("side")),
             }
+            tgt = lambda: _int(target, "страна")  # noqa: E731
+            item = lambda: _int(data.get("id"), "id")  # noqa: E731
+            actions.update({
+                "/api/ruler/settle_best": lambda: self.settle_best(conn, user),
+                "/api/season/aid": lambda: {"given": season.contribute(conn, user, _int(data.get("amount"), "сколько"))},
+                "/api/ruler/research": lambda: tech.set_research(conn, user, data.get("tech")),
+                "/api/ruler/treaty": lambda: {"signed": diplomacy.offer_treaty(conn, user, tgt(), data.get("kind"))},
+                "/api/ruler/betray": lambda: diplomacy.betray(conn, user, tgt()),
+                "/api/ruler/letter": lambda: notify.letter(
+                    conn, diplomacy.send_letter(conn, user, tgt(), data.get("text"))[0]),
+                "/api/ruler/spy": lambda: {"report": diplomacy.spy(conn, user, tgt(), data.get("mission"))},
+                "/api/ruler/flag": lambda: culture.set_flag(conn, user, data.get("pattern"), data.get("colors")),
+                "/api/ruler/anthem": lambda: culture.set_anthem(conn, user, data.get("text")),
+                "/api/post": lambda: culture.post(conn, user, data.get("text")),
+                "/api/post/like": lambda: culture.like(conn, user, item()),
+                "/api/ruler/post/remove": lambda: culture.remove_post(conn, user, item()),
+                "/api/ruler/trial": lambda: notify.trial(
+                    conn, culture.open_trial(conn, user, _int(target, "офицер"), data.get("charge"))[0]),
+                "/api/trial/vote": lambda: culture.vote_trial(conn, user, item(), bool(data.get("guilty"))),
+                "/api/report": lambda: notify.reported(
+                    conn, cfg, culture.report(conn, user, data.get("kind"), item())),
+                "/api/mod": lambda: culture.moderate(conn, cfg, user, data.get("kind"), item(), data.get("action")),
+            })
             fn = actions.get(path)
             if fn is None:
                 return self.json(404, {"error": "Не найдено"})
-            fn()
-            return self.json(200, {"ok": True})
+            res = fn()
+            out = {"ok": True}
+            if isinstance(res, dict) and path in ("/api/season/aid", "/api/ruler/treaty", "/api/ruler/spy"):
+                out.update(res)
+            return self.json(200, out)
+
+        def settle_best(self, conn, user):
+            if not user["country_id"]:
+                raise game.GameError("Сначала нужна своя страна")
+            spot = game.best_settle(conn, user["country_id"])
+            if spot is None:
+                raise game.GameError("Рядом нет свободной земли")
+            return game.settle(conn, cfg, user, *spot)
 
     return Handler
 

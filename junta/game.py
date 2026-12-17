@@ -572,6 +572,22 @@ def settle(conn, cfg, user, col, row):
                                   f"({mapgen.TERRAIN[p['terrain']]}).")
 
 
+def best_settle(conn, cid):
+    """Лучшая свободная клетка рядом со страной: по доходу, потом по еде. None, если некуда."""
+    cells = _cells(conn)
+    best, score = None, None
+    for (col, row), p in cells.items():
+        if p["owner_id"] is not None or p["terrain"] not in mapgen.SETTLEABLE:
+            continue
+        if not any(cells.get(n) is not None and cells[n]["owner_id"] == cid for n in mapgen.neighbors(col, row)):
+            continue
+        y = resources.YIELD.get(p["terrain"], (0, 0, 0, 0))
+        sc = (y[0] + 2 * y[1] + y[2] + 2 * y[3], -p["id"])
+        if score is None or sc > score:
+            best, score = (col, row), sc
+    return best
+
+
 def set_policy(conn, user, tax=None, military=None, motto=None, open_borders=None):
     if tax is not None and tax not in TAX_OPTIONS:
         raise GameError("Налог: 10, 25 или 50%")

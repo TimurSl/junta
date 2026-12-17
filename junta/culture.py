@@ -53,7 +53,7 @@ def set_flag(conn, user, pattern, colors):
     from . import game
     if pattern not in PATTERNS:
         raise game.GameError("Такого узора нет")
-    if not isinstance(colors, (list, tuple)) or len(colors) != 3 or any(c not in PALETTE for c in colors):
+    if not isinstance(colors, (list, tuple)) or len(colors) != 3 or any(not isinstance(c, str) or c not in PALETTE for c in colors):
         raise game.GameError("Нужно три цвета из палитры")
     flag = ":".join([pattern, *colors])
     with tx(conn):

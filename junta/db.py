@@ -270,6 +270,14 @@ CREATE TABLE IF NOT EXISTS reports (
     UNIQUE (kind, item_id, reporter_id)
 );
 -- бот ждёт от игрока текст следующим сообщением
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    keyboard TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS bot_pending (
     tg_id INTEGER PRIMARY KEY,
     action TEXT NOT NULL,

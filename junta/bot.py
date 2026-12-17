@@ -9,27 +9,29 @@ import sys
 import threading
 import time
 
-from . import auth, game, telegram
+from . import auth, botmenu, game, notify, telegram
 from .db import connect, current_day, get_meta, set_meta, tx
 
 HELP = (
     "<b>Хунта</b> — общий мрачный мир, где каждый может основать страну и довести её до ручки.\n\n"
+    "/menu — вся игра на кнопках: смены, правитель, дипломатия, плакаты, суды, сезон\n"
     "/login — код для входа на сайт\n"
     "/me — моя страна\n"
     "/found Название — поселиться на свободной земле и основать страну\n"
     "/countries — все страны, можно вступить\n"
     "/leave — уехать из страны\n"
-    "/work /farm /agitate — смена жителя, /army — солдата, /command — офицера\n"
+    "/work /farm /agitate /study — смена жителя, /army — солдата, /command — офицера\n"
     "/enlist — уйти в солдаты, /discharge — вернуться в жители\n"
     "/run Лозунг — пойти в правители\n"
     "/vote — проголосовать\n"
     "/news — новости прошлого дня\n\n"
     "Еда, дерево и железо копятся с земли. Без еды голод, без железа армия воюет вилами.\n"
     "Крестьяне и рядовые — боты, офицеров назначает правитель из солдат-игроков.\n"
-    "Войны, указы, рынок и карта — на сайте."
+    "Карта — в приложении: кнопка «Играть» слева от поля ввода."
 )
 
 COMMANDS = [
+    ("menu", "вся игра на кнопках"),
     ("login", "код для входа на сайт"),
     ("me", "моя страна"),
     ("found", "основать страну"),
@@ -41,12 +43,18 @@ COMMANDS = [
     ("enlist", "записаться в армию"),
     ("discharge", "вернуться к мирной жизни"),
     ("agitate", "агитировать сегодня"),
+    ("study", "изучать науку сегодня"),
+    ("season", "сезон и зал славы"),
+    ("posts", "плакаты"),
     ("vote", "голосовать"),
     ("news", "новости"),
     ("help", "что умеет бот"),
 ]
 
-DUTY_CMD = {"work": "work", "farm": "farm", "army": "army", "agitate": "propaganda", "command": "command"}
+DUTY_CMD = {"work": "work", "farm": "farm", "army": "army", "agitate": "propaganda", "command": "command",
+            "study": "study"}
+SCREEN_CMD = {"menu": "main", "season": "season", "posts": "posts", "ruler": "ruler", "trials": "trials",
+              "diplomacy": "diplo", "tech": "tech", "crisis": "crisis", "mod": "mod", "letters": "letters"}
 ROLE_CMD = {"enlist": "soldier", "discharge": "worker"}
 
 
@@ -69,11 +77,34 @@ class BotWorker:
                 self.cfg.telegram_bot_username = me.get("username", "")
             self.bot.call("setMyCommands",
                           commands=[{"command": c, "description": d} for c, d in COMMANDS])
+            if self.cfg.public_url.startswith("https://"):
+                # кнопка слева от поля ввода открывает сайт прямо в Telegram
+                self.bot.call("setChatMenuButton", menu_button={
+                    "type": "web_app", "text": "Играть", "web_app": {"url": self.cfg.public_url}})
         except Exception as e:
             print(f"Telegram: не удалось настроить бота: {e}", file=sys.stderr, flush=True)
 
+    def run_outbox(self, pause=0.05):
+        """Отдельный поток: личные уведомления из очереди (письма, жалобы, суды)."""
+        conn = connect(self.cfg.db)
+        while not self.stop.is_set():
+            try:
+                batch = notify.take(conn)
+            except Exception as e:
+                print(f"Telegram: очередь: {e!r}", file=sys.stderr, flush=True)
+                batch = []
+            for chat_id, text, kb in batch:
+                try:
+                    self.bot.send(chat_id, text, kb)
+                except telegram.TelegramError as e:
+                    print(f"Telegram: уведомление не ушло: {e}", file=sys.stderr, flush=True)
+                time.sleep(pause)
+            self.stop.wait(1 if batch else 3)
+        conn.close()
+
     def run(self):
         self.setup()
+        threading.Thread(target=self.run_outbox, name="telegram-outbox", daemon=True).start()
         conn = connect(self.cfg.db)
         backoff = 1
         while not self.stop.is_set():
@@ -106,7 +137,7 @@ class BotWorker:
             return  # в группах и каналах бот молчит
         text = (msg.get("text") or "").strip()
         if not text.startswith("/"):
-            return self.reply(msg, "Я понимаю команды. /help — список.")
+            return self.on_text(conn, msg, text)
         cmd, _, arg = text.partition(" ")
         cmd = cmd[1:].split("@", 1)[0].lower()
         arg = arg.strip()
@@ -123,12 +154,46 @@ class BotWorker:
         except game.GameError as e:
             return self.reply(msg, "⚠️ " + esc(e))
 
+    def user_for(self, conn, tg):
+        with tx(conn):
+            if auth.rate_limited(conn, f"bot:{tg['id']}", 30, 60):
+                raise game.GameError("Помедленнее")
+            uid = game.user_by_tg(conn, self.cfg, tg, from_bot=True)
+        user = game.get_user(conn, uid)
+        if user["banned"]:
+            raise game.GameError("Доступ закрыт")
+        return user
+
+    def on_text(self, conn, msg, text):
+        """Обычный текст: ответ на кнопку «напиши …» или подсказка про меню."""
+        try:
+            user = self.user_for(conn, msg["from"])
+            p = botmenu.pending(conn, user)
+            if p is None or not text:
+                return self.reply(msg, "Вся игра в /menu. Команды: /help.")
+            answer, nxt = botmenu.apply_text(conn, self.cfg, user, p[0], p[1], text)
+            return self.reply(msg, answer, [[botmenu.b("➡️ Дальше", f"m:{nxt}"), botmenu.b("🏠 Меню", "m:main")]])
+        except (game.GameError, ValueError) as e:
+            return self.reply(msg, "⚠️ " + esc(e) + "\nПопробуй снова из /menu.")
+
+    def show(self, conn, msg, user, name, arg=""):
+        text, kb = botmenu.screen(conn, self.cfg, user, name, arg)
+        return self.reply(msg, text, kb)
+
     def command(self, conn, msg, user, cmd, arg):
         cfg = self.cfg
         if cmd in ("start", "help"):
             if arg == "login":
                 return self.send_code(conn, msg, user)
+            if cmd == "start":
+                self.reply(msg, HELP, self.site_button())
+                return self.show(conn, msg, user, "main")
             return self.reply(msg, HELP, self.site_button())
+        if cmd in SCREEN_CMD:
+            return self.show(conn, msg, user, SCREEN_CMD[cmd])
+        if cmd == "cancel":
+            botmenu.cancel(conn, user)
+            return self.reply(msg, "Ладно, отменил.", [[botmenu.b("🏠 Меню", "m:main")]])
         if cmd in ("login", "code"):
             return self.send_code(conn, msg, user)
         if cmd == "me":
@@ -213,8 +278,12 @@ class BotWorker:
                     raise game.GameError("Помедленнее")
                 uid = game.user_by_tg(conn, self.cfg, tg, from_bot=True)
             user = game.get_user(conn, uid)
+            if user["banned"]:
+                raise game.GameError("Доступ закрыт")
             kind, _, val = data.partition(":")
-            if kind == "vote":
+            if kind in ("m", "a", "t"):
+                answer = self.menu_callback(conn, cq, user, kind, val)
+            elif kind == "vote":
                 game.vote(conn, self.cfg, user, int(val))
                 answer = "Голос учтён"
             elif kind == "join":
@@ -229,11 +298,59 @@ class BotWorker:
             else:
                 answer = "Не понял"
         except (game.GameError, ValueError) as e:
-            answer = str(e)[:190]
+            answer = "⚠️ " + str(e)[:180]
+        except Exception as e:  # кнопка не должна вешать бота
+            print(f"Telegram: кнопка {data!r}: {e!r}", file=sys.stderr, flush=True)
+            answer = "⚠️ Что-то сломалось, попробуй ещё раз"
         try:
             self.bot.call("answerCallbackQuery", callback_query_id=cq.get("id"), text=answer)
         except telegram.TelegramError:
             pass
+
+    def menu_callback(self, conn, cq, user, kind, val):
+        msg = cq.get("message") or {}
+        if kind == "t":
+            action, _, arg = val.partition(":")
+            prompt = botmenu.ask(conn, user, action, arg)
+            self.send_chat(msg, prompt)
+            return "Жду текст"
+        answer = None
+        if kind == "a":
+            action, *args = val.split(":")
+            try:
+                answer, name, arg = botmenu.act(conn, self.cfg, user, action, args)
+            except IndexError:
+                raise game.GameError("Не понял") from None
+            if name is None:
+                return answer
+            user = game.get_user(conn, user["id"])
+        else:
+            name, _, arg = val.partition(":")
+        text, kb = botmenu.screen(conn, self.cfg, user, name, arg)
+        self.edit(msg, text, kb)
+        return answer or " "
+
+    def send_chat(self, msg, text, keyboard=None):
+        chat = (msg.get("chat") or {}).get("id")
+        if chat is None:
+            return
+        try:
+            self.bot.send(chat, text, keyboard)
+        except telegram.TelegramError as e:
+            print(f"Telegram: sendMessage: {e}", file=sys.stderr, flush=True)
+
+    def edit(self, msg, text, keyboard):
+        """Перерисовать сообщение с меню. Не вышло (старое сообщение) — прислать новое."""
+        chat, mid = (msg.get("chat") or {}).get("id"), msg.get("message_id")
+        if chat is None:
+            return
+        try:
+            self.bot.call("editMessageText", chat_id=chat, message_id=mid, text=text[:4000], parse_mode="HTML",
+                          disable_web_page_preview=True, reply_markup={"inline_keyboard": keyboard or []})
+        except telegram.TelegramError as e:
+            if "not modified" in str(e):
+                return
+            self.send_chat(msg, text, keyboard)
 
     # ------------------------------------------------------------ вывод
 
@@ -241,7 +358,7 @@ class BotWorker:
         url = self.cfg.public_url
         if not url.startswith("https://"):
             return None
-        return [[{"text": "🌍 Открыть игру", "web_app": {"url": url}}]]
+        return [[{"text": "🌍 Открыть приложение", "web_app": {"url": url}}], [{"text": "🏠 Меню на кнопках", "callback_data": "m:main"}]]
 
     def duty_buttons(self, user):
         if not user["country_id"]:
